@@ -21,6 +21,9 @@ A simple and user-friendly tool for downloading videos, audio, images, GIFs, and
   - **Coursera** and many more.
 - Automatically organizes all downloads into a `downloads/` directory.
 
+> [!NOTE]
+> To view the list of other available sites supported by yt-dlp use this command `yt-dlp --list-extractors` on command prompt.
+
 ---
 
 ## Getting Started
