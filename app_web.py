@@ -1,12 +1,17 @@
-﻿import json
+import hashlib
+import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
+import threading
+import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from fastapi import FastAPI, BackgroundTasks
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import uvicorn
@@ -18,6 +23,7 @@ DOWNLOAD_DIR.mkdir(exist_ok=True)
 STUDY_DIR.mkdir(exist_ok=True)
 ARCHIVE_FILE = BASE_DIR / "historial_descargas.txt"
 PRESETS_FILE = BASE_DIR / "presets.json"
+DB_FILE = BASE_DIR / "studio.db"
 
 LOUDNESS_PROFILES = {
     "none": None,
@@ -62,13 +68,164 @@ TEMP_SUFFIXES = (".part", ".ytdl", ".temp", ".tmp")
 app = FastAPI(title="Manteka Universal Media Studio")
 app.mount("/files", StaticFiles(directory=str(DOWNLOAD_DIR)), name="files")
 
-jobs = {}
+db_lock = threading.Lock()
+runtime_jobs: dict[str, dict] = {}
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def open_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(str(DB_FILE), check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    with db_lock:
+        conn = open_db()
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS jobs (
+                    job_id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    current TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS job_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id TEXT NOT NULL,
+                    msg TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_job_logs_job_id ON job_logs(job_id, id);
+                """
+            )
+            conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'interrupted',
+                    current = 'Interrumpido por reinicio del servidor.',
+                    updated_at = ?
+                WHERE status IN ('queued', 'running')
+                """,
+                (now_iso(),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def db_create_job(job_id: str, kind: str, current: str = "Preparando cola..."):
+    ts = now_iso()
+    with db_lock:
+        conn = open_db()
+        try:
+            conn.execute(
+                """
+                INSERT INTO jobs (job_id, kind, status, current, created_at, updated_at)
+                VALUES (?, ?, 'queued', ?, ?, ?)
+                """,
+                (job_id, kind, current, ts, ts),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def db_update_job(job_id: str, *, status: str | None = None, current: str | None = None):
+    sets = ["updated_at = ?"]
+    params: list = [now_iso()]
+    if status is not None:
+        sets.append("status = ?")
+        params.append(status)
+    if current is not None:
+        sets.append("current = ?")
+        params.append(current)
+    params.append(job_id)
+    with db_lock:
+        conn = open_db()
+        try:
+            conn.execute(f"UPDATE jobs SET {', '.join(sets)} WHERE job_id = ?", params)
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def db_append_log(job_id: str, msg: str):
+    ts = now_iso()
+    with db_lock:
+        conn = open_db()
+        try:
+            conn.execute(
+                "INSERT INTO job_logs (job_id, msg, created_at) VALUES (?, ?, ?)",
+                (job_id, msg, ts),
+            )
+            conn.execute("UPDATE jobs SET updated_at = ? WHERE job_id = ?", (ts, job_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def db_get_job_snapshot(job_id: str, after_id: int = 0) -> dict | None:
+    with db_lock:
+        conn = open_db()
+        try:
+            row = conn.execute(
+                "SELECT job_id, kind, status, current, created_at, updated_at FROM jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if not row:
+                return None
+            log_rows = conn.execute(
+                "SELECT id, msg FROM job_logs WHERE job_id = ? AND id > ? ORDER BY id ASC",
+                (job_id, after_id),
+            ).fetchall()
+            all_logs = [r["msg"] for r in log_rows]
+            last_id = log_rows[-1]["id"] if log_rows else after_id
+            return {
+                "job_id": row["job_id"],
+                "kind": row["kind"],
+                "status": row["status"],
+                "current": row["current"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+                "logs": all_logs[-160:],
+                "last_log_id": last_id,
+            }
+        finally:
+            conn.close()
+
+
+def db_list_jobs(limit: int = 20) -> list[dict]:
+    with db_lock:
+        conn = open_db()
+        try:
+            rows = conn.execute(
+                """
+                SELECT job_id, kind, status, current, created_at, updated_at
+                FROM jobs
+                ORDER BY rowid DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
 
 class DownloadRequest(BaseModel):
     urls: str
-    mode: str = "mp3"          # mp3, wav, mp4, study
-    loudness: str = "none"     # none, study, club
-    study_tag: str = ""        # opcional: Historia, Podcasts, Audiolibros...
+    mode: str = "mp3"
+    loudness: str = "none"
+    study_tag: str = ""
+
 
 class PresetSaveRequest(BaseModel):
     name: str
@@ -76,32 +233,39 @@ class PresetSaveRequest(BaseModel):
     loudness: str = "none"
     study_tag: str = ""
 
+
 class PresetDeleteRequest(BaseModel):
     name: str
+
 
 class TrimMediaRequest(BaseModel):
     rel_path: str
     start_time: str = "0"
     end_time: str = ""
-    output_format: str = "auto"  # auto, mp3, wav, mp4
-    dest_root: str = "same"      # same, study, general
+    output_format: str = "auto"
+    dest_root: str = "same"
     study_tag: str = ""
+
 
 class DeleteFileRequest(BaseModel):
     rel_path: str
 
+
 class NormalizeFileRequest(BaseModel):
     rel_path: str
-    profile: str = "study"     # study (-16 LUFS) o club (-9.5 LUFS)
+    profile: str = "study"
+
 
 class MoveFileRequest(BaseModel):
     rel_path: str
-    dest_root: str = "study"   # general o study
-    study_tag: str = ""        # subcarpeta opcional dentro de Estudio
+    dest_root: str = "study"
+    study_tag: str = ""
+
 
 class BatchNormalizeRequest(BaseModel):
     rel_paths: list[str]
-    profile: str = "study"     # study (-16 LUFS) o club (-9.5 LUFS)
+    profile: str = "study"
+
 
 def get_full_env():
     env = os.environ.copy()
@@ -117,16 +281,18 @@ def get_full_env():
     env["PYTHONIOENCODING"] = "utf-8"
     return env
 
+
 def sanitize_subtag(raw_tag: str) -> str:
     cleaned = re.sub(r'[\\/:*?"<>|]+', "", (raw_tag or "").strip())
     cleaned = re.sub(r"\s+", " ", cleaned).strip(". ")
     return cleaned[:40]
 
+
 def parse_timecode_seconds(raw: str) -> float | None:
     s = (raw or "").strip()
     if not s:
         return None
-    if re.fullmatch(r"\d+(\.\d+)?", s):
+    if re.fullmatch(r"\d+(?:\.\d+)?", s):
         val = float(s)
         return val if val >= 0 else None
     parts = s.split(":")
@@ -148,12 +314,121 @@ def parse_timecode_seconds(raw: str) -> float | None:
     except ValueError:
         return None
 
+
 def format_hms(seconds: float) -> str:
     total_ms = int(round(seconds * 1000))
     hours, rem_ms = divmod(total_ms, 3_600_000)
     mins, rem_ms = divmod(rem_ms, 60_000)
     secs = rem_ms / 1000.0
     return f"{hours:02d}:{mins:02d}:{secs:06.3f}".replace(".", "_")
+
+
+def normalize_title_key(stem: str) -> str:
+    s = stem.lower()
+    s = re.sub(r"_trim_\d{2}_\d{2}_\d{2}_\d{3}_a_(?:\d{2}_\d{2}_\d{2}_\d{3}|fin)(?:_[0-9a-f]{4})?", "", s)
+    s = re.sub(r"\[[^\]]*\]|\([^\)]*\)", " ", s)
+    s = re.sub(r"[^a-z0-9áéíóúñü]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def build_library_audit() -> dict:
+    media_files: list[dict] = []
+    temp_files: list[dict] = []
+    empty_or_tiny: list[dict] = []
+
+    for f in sorted(DOWNLOAD_DIR.rglob("*")):
+        if not f.is_file():
+            continue
+        rel = f.relative_to(DOWNLOAD_DIR).as_posix()
+        size_bytes = f.stat().st_size
+        size_mb = round(size_bytes / (1024 * 1024), 2)
+
+        if is_temp_file(f):
+            temp_files.append({"rel_path": rel, "name": f.name, "size_mb": size_mb})
+            continue
+
+        if f.suffix.lower() in ALL_MEDIA_EXTS:
+            if size_bytes < 1024:
+                empty_or_tiny.append({"rel_path": rel, "name": f.name, "size_bytes": size_bytes})
+            media_files.append({
+                "path": f,
+                "rel_path": rel,
+                "name": f.name,
+                "stem": f.stem,
+                "ext": f.suffix.lower(),
+                "size_bytes": size_bytes,
+                "size_mb": size_mb,
+                "norm_key": normalize_title_key(f.stem),
+            })
+
+    by_size: dict[int, list[dict]] = {}
+    for item in media_files:
+        by_size.setdefault(item["size_bytes"], []).append(item)
+
+    by_hash: dict[str, list[dict]] = {}
+    for _, group in by_size.items():
+        if len(group) < 2:
+            continue
+        for item in group:
+            try:
+                digest = sha256_file(item["path"])
+                by_hash.setdefault(digest, []).append(item)
+            except Exception:
+                pass
+
+    exact_dupes = []
+    exact_rel_set = set()
+    for digest, group in by_hash.items():
+        if len(group) > 1:
+            for g in group:
+                exact_rel_set.add(g["rel_path"])
+            exact_dupes.append({
+                "type": "exact_hash",
+                "hash_short": digest[:12],
+                "items": [
+                    {"rel_path": g["rel_path"], "name": g["name"], "size_mb": g["size_mb"]}
+                    for g in group
+                ],
+            })
+
+    by_norm: dict[str, list[dict]] = {}
+    for item in media_files:
+        if item["norm_key"]:
+            by_norm.setdefault(item["norm_key"], []).append(item)
+
+    similar_dupes = []
+    for norm_key, group in by_norm.items():
+        if len(group) < 2:
+            continue
+        rels = {g["rel_path"] for g in group}
+        if rels == exact_rel_set and len(exact_dupes) == 1:
+            continue
+        similar_dupes.append({
+            "type": "similar_title",
+            "norm_key": norm_key,
+            "items": [
+                {"rel_path": g["rel_path"], "name": g["name"], "size_mb": g["size_mb"]}
+                for g in group
+            ],
+        })
+
+    return {
+        "ok": True,
+        "total_media": len(media_files),
+        "exact_duplicates": exact_dupes,
+        "similar_duplicates": similar_dupes,
+        "temp_files": temp_files,
+        "tiny_files": empty_or_tiny,
+    }
+
 
 def normalize_preset_item(item: dict) -> dict | None:
     if not isinstance(item, dict):
@@ -175,6 +450,7 @@ def normalize_preset_item(item: dict) -> dict | None:
         "study_tag": study_tag,
     }
 
+
 def load_presets() -> list[dict]:
     if not PRESETS_FILE.exists():
         save_presets(DEFAULT_PRESETS)
@@ -194,17 +470,20 @@ def load_presets() -> list[dict]:
     except Exception:
         return [dict(p) for p in DEFAULT_PRESETS]
 
+
 def save_presets(presets: list[dict]):
     PRESETS_FILE.write_text(
         json.dumps(presets, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
 
+
 def resolve_safe_download_path(rel_path: str) -> Path | None:
     candidate = (DOWNLOAD_DIR / rel_path).resolve()
     if candidate == DOWNLOAD_DIR or DOWNLOAD_DIR not in candidate.parents:
         return None
     return candidate
+
 
 def resolve_target_dir(dest_root: str, study_tag: str, fallback_dir: Path | None = None) -> Path:
     if dest_root == "same" and fallback_dir:
@@ -217,17 +496,32 @@ def resolve_target_dir(dest_root: str, study_tag: str, fallback_dir: Path | None
         return target_dir
     return DOWNLOAD_DIR
 
+
 def is_temp_file(path: Path) -> bool:
     name = path.name.lower()
     return name.startswith(TEMP_PREFIXES) or name.endswith(TEMP_SUFFIXES)
 
+
+def set_job_state(job_id: str, *, status: str | None = None, current: str | None = None):
+    rt = runtime_jobs.get(job_id)
+    if rt is not None:
+        if status is not None:
+            rt["status"] = status
+        if current is not None:
+            rt["current"] = current
+    db_update_job(job_id, status=status, current=current)
+
+
 def append_log(job_id: str | None, logs: list[str], msg: str):
     logs.append(msg)
-    if job_id and job_id in jobs:
-        jlogs = jobs[job_id]["logs"]
-        jlogs.append(msg)
-        if len(jlogs) > 160:
-            jlogs.pop(0)
+    if job_id:
+        rt = runtime_jobs.get(job_id)
+        if rt is not None:
+            rt["logs"].append(msg)
+            if len(rt["logs"]) > 160:
+                rt["logs"].pop(0)
+        db_append_log(job_id, msg)
+
 
 def kill_process_tree(proc: subprocess.Popen | None):
     if not proc or proc.poll() is not None:
@@ -247,8 +541,13 @@ def kill_process_tree(proc: subprocess.Popen | None):
         except Exception:
             pass
 
+
 def is_job_cancelled(job_id: str | None) -> bool:
-    return bool(job_id and job_id in jobs and jobs[job_id].get("cancel_requested"))
+    if not job_id:
+        return False
+    rt = runtime_jobs.get(job_id)
+    return bool(rt and rt.get("cancel_requested"))
+
 
 def run_tracked_process(cmd: list[str], env: dict, job_id: str | None = None, capture_lines: list[str] | None = None) -> int:
     proc = subprocess.Popen(
@@ -260,8 +559,8 @@ def run_tracked_process(cmd: list[str], env: dict, job_id: str | None = None, ca
         errors="replace",
         env=env,
     )
-    if job_id and job_id in jobs:
-        jobs[job_id]["proc"] = proc
+    if job_id and job_id in runtime_jobs:
+        runtime_jobs[job_id]["proc"] = proc
     if proc.stdout:
         for line in proc.stdout:
             if is_job_cancelled(job_id):
@@ -270,9 +569,10 @@ def run_tracked_process(cmd: list[str], env: dict, job_id: str | None = None, ca
             if capture_lines is not None:
                 capture_lines.append(line)
     rc = proc.wait()
-    if job_id and job_id in jobs:
-        jobs[job_id]["proc"] = None
+    if job_id and job_id in runtime_jobs:
+        runtime_jobs[job_id]["proc"] = None
     return rc
+
 
 def parse_loudnorm_json(lines: list[str]) -> dict | None:
     text = "".join(lines)
@@ -286,6 +586,7 @@ def parse_loudnorm_json(lines: list[str]) -> dict | None:
             continue
     return None
 
+
 def measure_loudness(audio_path: Path, env: dict, job_id: str | None = None) -> tuple[dict | None, bool]:
     cmd = [
         "ffmpeg", "-hide_banner", "-nostats", "-i", str(audio_path),
@@ -298,16 +599,17 @@ def measure_loudness(audio_path: Path, env: dict, job_id: str | None = None) -> 
         return None, True
     return parse_loudnorm_json(raw_lines), False
 
+
 def normalize_audio_file(audio_path: Path, profile_key: str, env: dict, logs: list[str], job_id: str | None = None) -> bool:
     prof = LOUDNESS_PROFILES.get(profile_key)
     if not prof or not audio_path.exists():
         return True
     label, target = prof
 
-    append_log(job_id, logs, f"📏 Midiendo sonoridad ({label}) en: {audio_path.name}")
+    append_log(job_id, logs, f"Midendo sonoridad ({label}) en: {audio_path.name}")
     measured, cancelled = measure_loudness(audio_path, env, job_id=job_id)
     if cancelled:
-        append_log(job_id, logs, f"⏹️ Normalización detenida en: {audio_path.name}")
+        append_log(job_id, logs, f"Normalización detenida en: {audio_path.name}")
         return False
 
     if measured:
@@ -320,11 +622,11 @@ def normalize_audio_file(audio_path: Path, profile_key: str, env: dict, logs: li
         append_log(
             job_id,
             logs,
-            f"🎚️ Aplicando 2ª pasada {label} (previo {measured['input_i']} LUFS / pico {measured['input_tp']} dBTP) a: {audio_path.name}"
+            f"Aplicando 2a pasada {label} (previo {measured['input_i']} LUFS / pico {measured['input_tp']} dBTP) a: {audio_path.name}"
         )
     else:
         af_filter = f"loudnorm=I={target['I']}:TP={target['TP']}:LRA={target['LRA']}"
-        append_log(job_id, logs, f"🎚️ Aplicando {label} a: {audio_path.name}")
+        append_log(job_id, logs, f"Aplicando {label} a: {audio_path.name}")
 
     temp_path = audio_path.with_name(f".norm_{uuid.uuid4().hex[:6]}_{audio_path.name}")
     cmd = ["ffmpeg", "-y", "-i", str(audio_path), "-af", af_filter]
@@ -337,18 +639,19 @@ def normalize_audio_file(audio_path: Path, profile_key: str, env: dict, logs: li
     if is_job_cancelled(job_id):
         if temp_path.exists():
             temp_path.unlink(missing_ok=True)
-        append_log(job_id, logs, f"⏹️ Normalización detenida en: {audio_path.name}")
+        append_log(job_id, logs, f"Normalización detenida en: {audio_path.name}")
         return False
 
     if rc == 0 and temp_path.exists() and temp_path.stat().st_size > 0:
         shutil.move(str(temp_path), str(audio_path))
-        append_log(job_id, logs, f"✅ Normalizado ({label}): {audio_path.name}")
+        append_log(job_id, logs, f"Normalizado ({label}): {audio_path.name}")
         return True
 
     if temp_path.exists():
         temp_path.unlink(missing_ok=True)
-    append_log(job_id, logs, f"⚠️ No se pudo normalizar {audio_path.name}; se conserva el original.")
+    append_log(job_id, logs, f"No se pudo normalizar {audio_path.name}; se conserva el original.")
     return False
+
 
 def run_download_job(job_id: str, url_list: list[str], mode: str, loudness: str, study_tag: str):
     env = get_full_env()
@@ -360,9 +663,8 @@ def run_download_job(job_id: str, url_list: list[str], mode: str, loudness: str,
         url = raw_url.strip()
         if not url:
             continue
-        jobs[job_id]["status"] = "running"
-        jobs[job_id]["current"] = f"[{idx}/{total}] Procesando: {url}"
-        append_log(job_id, [], f"▶ Iniciando ({idx}/{total}): {url}")
+        set_job_state(job_id, status="running", current=f"[{idx}/{total}] Procesando: {url}")
+        append_log(job_id, [], f"Iniciando ({idx}/{total}): {url}")
 
         try:
             target_dir = resolve_target_dir("study" if mode == "study" else "general", study_tag)
@@ -401,7 +703,7 @@ def run_download_job(job_id: str, url_list: list[str], mode: str, loudness: str,
                         "-P", str(target_dir),
                         url
                     ]
-                else:  # mp4
+                else:
                     cmd = [
                         "yt-dlp", "-f", "bv*+ba/b",
                         "--merge-output-format", "mp4",
@@ -420,7 +722,8 @@ def run_download_job(job_id: str, url_list: list[str], mode: str, loudness: str,
                 errors="replace",
                 env=env
             )
-            jobs[job_id]["proc"] = process
+            if job_id in runtime_jobs:
+                runtime_jobs[job_id]["proc"] = process
             if process.stdout:
                 for line in process.stdout:
                     if is_job_cancelled(job_id):
@@ -430,16 +733,17 @@ def run_download_job(job_id: str, url_list: list[str], mode: str, loudness: str,
                     if clean_line:
                         append_log(job_id, [], clean_line)
             process.wait()
-            jobs[job_id]["proc"] = None
+            if job_id in runtime_jobs:
+                runtime_jobs[job_id]["proc"] = None
 
             if is_job_cancelled(job_id):
-                append_log(job_id, [], f"⏹️ Descarga detenida en: {url}")
+                append_log(job_id, [], f"Descarga detenida en: {url}")
                 break
 
             if process.returncode == 0:
                 rel_dest = target_dir.relative_to(DOWNLOAD_DIR).as_posix()
                 dest_label = f"downloads/{rel_dest}" if rel_dest != "." else "downloads"
-                append_log(job_id, [], f"✅ Completado en {dest_label}: {url}")
+                append_log(job_id, [], f"Completado en {dest_label}: {url}")
                 if mode != "mp4" and loudness != "none":
                     new_audios = [
                         p for p in target_dir.iterdir()
@@ -452,17 +756,17 @@ def run_download_job(job_id: str, url_list: list[str], mode: str, loudness: str,
                             break
                         normalize_audio_file(audio_p, loudness, env, [], job_id=job_id)
             else:
-                append_log(job_id, [], f"⚠️ Finalizado con aviso (código {process.returncode}): {url}")
+                append_log(job_id, [], f"Finalizado con aviso (codigo {process.returncode}): {url}")
         except Exception as e:
-            append_log(job_id, [], f"❌ Error con {url}: {e}")
+            append_log(job_id, [], f"Error con {url}: {e}")
 
-    jobs[job_id]["proc"] = None
+    if job_id in runtime_jobs:
+        runtime_jobs[job_id]["proc"] = None
     if is_job_cancelled(job_id):
-        jobs[job_id]["status"] = "cancelled"
-        jobs[job_id]["current"] = "Trabajo detenido por el usuario."
+        set_job_state(job_id, status="cancelled", current="Trabajo detenido por el usuario.")
     else:
-        jobs[job_id]["status"] = "completed"
-        jobs[job_id]["current"] = "Todas las descargas han finalizado."
+        set_job_state(job_id, status="completed", current="Todas las descargas han finalizado.")
+
 
 def run_batch_normalize_job(job_id: str, rel_paths: list[str], profile: str):
     env = get_full_env()
@@ -475,22 +779,38 @@ def run_batch_normalize_job(job_id: str, rel_paths: list[str], profile: str):
         target = resolve_safe_download_path(rel)
         if not target or not target.exists() or not target.is_file() or target.suffix.lower() not in AUDIO_EXTS:
             continue
-        jobs[job_id]["status"] = "running"
-        jobs[job_id]["current"] = f"[{idx}/{total}] Normalizando: {target.name}"
+        set_job_state(job_id, status="running", current=f"[{idx}/{total}] Normalizando: {target.name}")
         if normalize_audio_file(target, profile, env, [], job_id=job_id):
             ok_count += 1
 
-    jobs[job_id]["proc"] = None
+    if job_id in runtime_jobs:
+        runtime_jobs[job_id]["proc"] = None
     if is_job_cancelled(job_id):
-        jobs[job_id]["status"] = "cancelled"
-        jobs[job_id]["current"] = f"Normalización por lote detenida ({ok_count}/{total} completados)."
+        set_job_state(
+            job_id,
+            status="cancelled",
+            current=f"Normalización por lote detenida ({ok_count}/{total} completados).",
+        )
     else:
-        jobs[job_id]["status"] = "completed"
-        jobs[job_id]["current"] = f"Normalización por lote finalizada ({ok_count}/{total} audios)."
+        set_job_state(
+            job_id,
+            status="completed",
+            current=f"Normalización por lote finalizada ({ok_count}/{total} audios).",
+        )
+
+
+init_db()
+
+
+@app.get("/api/audit")
+def audit_library():
+    return build_library_audit()
+
 
 @app.get("/api/presets")
 def get_presets():
     return {"presets": load_presets()}
+
 
 @app.post("/api/presets")
 def upsert_preset(req: PresetSaveRequest):
@@ -509,6 +829,7 @@ def upsert_preset(req: PresetSaveRequest):
     save_presets(presets)
     return {"ok": True, "presets": presets, "saved": norm}
 
+
 @app.post("/api/presets/delete")
 def delete_preset(req: PresetDeleteRequest):
     target_name = (req.name or "").strip().lower()
@@ -520,6 +841,7 @@ def delete_preset(req: PresetDeleteRequest):
         return JSONResponse({"error": "Preset no encontrado."}, status_code=404)
     save_presets(filtered)
     return {"ok": True, "presets": filtered}
+
 
 @app.post("/api/trim-file")
 def trim_media_file(req: TrimMediaRequest):
@@ -572,7 +894,7 @@ def trim_media_file(req: TrimMediaRequest):
         cmd += ["-vn", "-codec:a", "libmp3lame", "-b:a", "320k"]
     elif out_ext == ".wav":
         cmd += ["-vn", "-codec:a", "pcm_s16le"]
-    else:  # .mp4
+    else:
         cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
 
     cmd.append(str(temp_dst))
@@ -592,6 +914,7 @@ def trim_media_file(req: TrimMediaRequest):
         "message": f"Generado: downloads/{new_rel}",
     }
 
+
 @app.post("/api/download")
 def start_download(req: DownloadRequest, background_tasks: BackgroundTasks):
     lines = [u.strip() for u in req.urls.splitlines() if u.strip() and not u.strip().startswith("#")]
@@ -601,7 +924,8 @@ def start_download(req: DownloadRequest, background_tasks: BackgroundTasks):
     loudness = req.loudness if req.loudness in LOUDNESS_PROFILES else "none"
     study_tag = sanitize_subtag(req.study_tag)
     job_id = str(uuid.uuid4())[:8]
-    jobs[job_id] = {
+    db_create_job(job_id, "download", "Preparando cola...")
+    runtime_jobs[job_id] = {
         "status": "queued",
         "current": "Preparando cola...",
         "logs": [],
@@ -610,6 +934,7 @@ def start_download(req: DownloadRequest, background_tasks: BackgroundTasks):
     }
     background_tasks.add_task(run_download_job, job_id, lines, mode, loudness, study_tag)
     return {"job_id": job_id}
+
 
 @app.post("/api/normalize-batch")
 def start_batch_normalize(req: BatchNormalizeRequest, background_tasks: BackgroundTasks):
@@ -624,7 +949,8 @@ def start_batch_normalize(req: BatchNormalizeRequest, background_tasks: Backgrou
     if not unique_paths:
         return JSONResponse({"error": "No hay audios seleccionados para normalizar."}, status_code=400)
     job_id = str(uuid.uuid4())[:8]
-    jobs[job_id] = {
+    db_create_job(job_id, "batch_normalize", "Preparando normalización por lote...")
+    runtime_jobs[job_id] = {
         "status": "queued",
         "current": "Preparando normalización por lote...",
         "logs": [],
@@ -634,25 +960,97 @@ def start_batch_normalize(req: BatchNormalizeRequest, background_tasks: Backgrou
     background_tasks.add_task(run_batch_normalize_job, job_id, unique_paths, req.profile)
     return {"job_id": job_id, "count": len(unique_paths)}
 
+
 @app.post("/api/cancel/{job_id}")
 def cancel_job(job_id: str):
-    if job_id not in jobs:
+    snap = db_get_job_snapshot(job_id)
+    if not snap and job_id not in runtime_jobs:
         return JSONResponse({"error": "Tarea no encontrada"}, status_code=404)
-    jobs[job_id]["cancel_requested"] = True
-    jobs[job_id]["current"] = "Deteniendo proceso..."
-    kill_process_tree(jobs[job_id].get("proc"))
+    rt = runtime_jobs.get(job_id)
+    if rt is not None:
+        rt["cancel_requested"] = True
+        rt["current"] = "Deteniendo proceso..."
+        kill_process_tree(rt.get("proc"))
+    db_update_job(job_id, current="Deteniendo proceso...")
     return {"ok": True, "job_id": job_id}
+
+
+@app.get("/api/jobs")
+def list_jobs(limit: int = 20):
+    safe_limit = max(1, min(int(limit or 20), 100))
+    return {"jobs": db_list_jobs(safe_limit)}
+
 
 @app.get("/api/status/{job_id}")
 def get_status(job_id: str):
-    if job_id not in jobs:
+    snap = db_get_job_snapshot(job_id)
+    if not snap:
         return JSONResponse({"error": "Tarea no encontrada"}, status_code=404)
-    j = jobs[job_id]
     return {
-        "status": j["status"],
-        "current": j["current"],
-        "logs": j["logs"],
+        "status": snap["status"],
+        "current": snap["current"],
+        "logs": snap["logs"],
+        "last_log_id": snap["last_log_id"],
     }
+
+
+@app.get("/api/stream/{job_id}")
+def stream_job(job_id: str, after_id: int = 0):
+    initial = db_get_job_snapshot(job_id, after_id=after_id)
+    if not initial:
+        return JSONResponse({"error": "Tarea no encontrada"}, status_code=404)
+
+    def event_generator():
+        cursor = after_id
+        last_payload_sig = None
+        terminal_statuses = {"completed", "cancelled", "interrupted"}
+        while True:
+            snap = db_get_job_snapshot(job_id, after_id=cursor)
+            if not snap:
+                break
+            with db_lock:
+                conn = open_db()
+                try:
+                    new_rows = conn.execute(
+                        "SELECT id, msg FROM job_logs WHERE job_id = ? AND id > ? ORDER BY id ASC",
+                        (job_id, cursor),
+                    ).fetchall()
+                finally:
+                    conn.close()
+            for r in new_rows:
+                cursor = r["id"]
+                payload = json.dumps({"id": r["id"], "msg": r["msg"]}, ensure_ascii=False)
+                yield f"event: log\ndata: {payload}\n\n"
+
+            sig = (snap["status"], snap["current"], cursor)
+            if sig != last_payload_sig:
+                last_payload_sig = sig
+                st_payload = json.dumps(
+                    {
+                        "status": snap["status"],
+                        "current": snap["current"],
+                        "last_log_id": cursor,
+                    },
+                    ensure_ascii=False,
+                )
+                yield f"event: state\ndata: {st_payload}\n\n"
+
+            if snap["status"] in terminal_statuses and not new_rows:
+                yield f"event: done\ndata: {json.dumps({'status': snap['status'], 'current': snap['current']}, ensure_ascii=False)}\n\n"
+                break
+
+            time.sleep(0.35)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
 
 @app.get("/api/analyze-lufs")
 def analyze_lufs(rel_path: str):
@@ -670,6 +1068,7 @@ def analyze_lufs(rel_path: str):
         "true_peak_dbtp": metrics.get("input_tp"),
         "lra": metrics.get("input_lra"),
     }
+
 
 @app.get("/api/library")
 def list_library():
@@ -701,6 +1100,7 @@ def list_library():
     files.sort(key=lambda x: (-x["mtime"], x["name"]))
     return {"files": files[:150]}
 
+
 @app.post("/api/move-file")
 def move_file(req: MoveFileRequest):
     if req.dest_root not in ("general", "study"):
@@ -723,6 +1123,7 @@ def move_file(req: MoveFileRequest):
     except Exception as e:
         return JSONResponse({"error": f"No se pudo mover: {e}"}, status_code=500)
 
+
 @app.post("/api/normalize-file")
 def normalize_existing_file(req: NormalizeFileRequest):
     if req.profile not in ("study", "club"):
@@ -738,6 +1139,7 @@ def normalize_existing_file(req: NormalizeFileRequest):
         return JSONResponse({"error": logs[-1] if logs else "Error al normalizar."}, status_code=500)
     return {"ok": True, "profile": req.profile, "message": logs[-1] if logs else "Normalizado."}
 
+
 @app.post("/api/delete-file")
 def delete_file(req: DeleteFileRequest):
     target = resolve_safe_download_path(req.rel_path)
@@ -748,6 +1150,7 @@ def delete_file(req: DeleteFileRequest):
         return {"ok": True, "deleted": req.rel_path}
     except Exception as e:
         return JSONResponse({"error": f"No se pudo eliminar: {e}"}, status_code=500)
+
 
 @app.post("/api/clean-temp")
 def clean_temp():
@@ -762,12 +1165,14 @@ def clean_temp():
                 pass
     return {"ok": True, "removed_count": len(removed), "removed": removed}
 
+
 @app.get("/api/archive")
 def get_archive():
     if not ARCHIVE_FILE.exists():
         return {"count": 0, "entries": []}
     lines = [ln.strip() for ln in ARCHIVE_FILE.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
     return {"count": len(lines), "entries": lines[-40:]}
+
 
 @app.post("/api/clear-archive")
 def clear_archive():
@@ -777,10 +1182,12 @@ def clear_archive():
         ARCHIVE_FILE.write_text("", encoding="utf-8")
     return {"ok": True, "cleared_count": prev_count}
 
+
 @app.post("/api/open-folder")
 def open_folder():
     os.startfile(str(DOWNLOAD_DIR))
     return {"ok": True}
+
 
 @app.get("/", response_class=HTMLResponse)
 def index():
@@ -832,6 +1239,10 @@ def index():
   a.dl-link { color: var(--green); text-decoration: none; font-weight: 600; font-size: 0.9rem; white-space: nowrap; }
   audio { width: 100%; height: 34px; border-radius: 8px; }
   .trim-panel { display: none; gap: 8px; flex-wrap: wrap; align-items: center; background: #0b1120; border: 1px solid #334155; border-radius: 10px; padding: 8px 10px; font-size: 0.8rem; }
+  .audit-box { display: none; margin-bottom: 12px; background: #0b1120; border: 1px solid #334155; border-radius: 12px; padding: 14px; font-size: 0.85rem; }
+  .audit-group { padding: 8px 10px; border-radius: 8px; background: #020617; border: 1px solid #1e293b; margin-top: 8px; }
+  .audit-item { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 4px 0; flex-wrap: wrap; }
+  .shortcuts-hint { font-size: 0.78rem; color: var(--muted); margin-top: 8px; }
   .search-box { width: 100%; box-sizing: border-box; margin-bottom: 10px; padding: 9px 12px; font-size: 0.9rem; }
   .batch-bar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; background: #0b1120; border: 1px solid #334155; border-radius: 10px; padding: 9px 12px; margin-bottom: 12px; font-size: 0.84rem; color: var(--muted); }
   .archive-box { margin-top: 10px; margin-bottom: 12px; background: #020617; border: 1px solid #334155; border-radius: 10px; padding: 12px; font-family: Consolas, monospace; font-size: 0.82rem; color: #cbd5e1; max-height: 160px; overflow-y: auto; white-space: pre-wrap; display: none; }
@@ -840,49 +1251,54 @@ def index():
   .time-input { padding: 4px 8px; font-size: 0.78rem; border-radius: 7px; width: 82px; font-family: Consolas, monospace; }
   .preset-select { padding: 7px 10px; font-size: 0.84rem; border-radius: 8px; min-width: 210px; }
   .preset-input { padding: 7px 10px; font-size: 0.84rem; border-radius: 8px; width: 180px; }
+  .job-history-select { padding: 6px 10px; font-size: 0.8rem; border-radius: 8px; max-width: 250px; }
 </style>
 </head>
 <body>
 <div class="container">
-  <h1>🎛️ Manteka Universal Media Studio</h1>
-  <div class="sub">YouTube • Spotify • SoundCloud • Mixcloud • Bandcamp • TikTok • Instagram • Estudio &amp; Podcasts</div>
+  <h1>Manteka Universal Media Studio</h1>
+  <div class="sub">YouTube &bull; Spotify &bull; SoundCloud &bull; Mixcloud &bull; Bandcamp &bull; TikTok &bull; Instagram &bull; Estudio &amp; Podcasts</div>
 
   <div class="card">
     <div class="preset-bar">
-      <span class="preset-label">⚡ Presets:</span>
+      <span class="preset-label">Presets:</span>
       <select id="presetSelect" class="preset-select" onchange="applySelectedPreset()" title="Cargar preset guardado">
-        <option value="">— Seleccionar preset —</option>
+        <option value="">&mdash; Seleccionar preset &mdash;</option>
       </select>
       <input type="text" id="presetName" class="preset-input" placeholder="Nombre del preset..." />
-      <button class="btn-sec" style="padding:7px 12px; font-size:0.82rem;" onclick="saveCurrentPreset()">💾 Guardar preset</button>
+      <button class="btn-sec" style="padding:7px 12px; font-size:0.82rem;" onclick="saveCurrentPreset()">Guardar preset</button>
       <button class="btn-del" style="padding:7px 12px; font-size:0.82rem;" onclick="deleteSelectedPreset()">Borrar preset</button>
     </div>
 
     <textarea id="urls" placeholder="Pega uno o varios enlaces aquí (uno por línea)..."></textarea>
     <div class="controls">
       <select id="mode" onchange="toggleStudyTag()">
-        <option value="mp3">🎵 Audio MP3 (Máxima calidad + Carátula)</option>
-        <option value="study">📚 Estudio / Podcast / Audio largo (Carpeta Estudio)</option>
-        <option value="wav">🎛️ Audio WAV (Sin pérdida / DJ &amp; Studio)</option>
-        <option value="mp4">🎬 Video MP4 (Máxima calidad)</option>
+        <option value="mp3">Audio MP3 (Máxima calidad + Carátula)</option>
+        <option value="study">Estudio / Podcast / Audio largo (Carpeta Estudio)</option>
+        <option value="wav">Audio WAV (Sin pérdida / DJ &amp; Studio)</option>
+        <option value="mp4">Video MP4 (Máxima calidad)</option>
       </select>
       <input type="text" id="studyTag" placeholder="Subcarpeta Estudio (ej. Historia, Podcasts)" style="display:none; width: 250px;" />
       <select id="loudness" title="Perfil de normalización de volumen en 2 pasadas">
-        <option value="none">⚖️ Volumen: Original</option>
-        <option value="study">🎧 Estudio / Podcast (-16 LUFS · 2-pass)</option>
-        <option value="club">🔊 Club / DJ (-9.5 LUFS · 2-pass)</option>
+        <option value="none">Volumen: Original</option>
+        <option value="study">Estudio / Podcast (-16 LUFS &middot; 2-pass)</option>
+        <option value="club">Club / DJ (-9.5 LUFS &middot; 2-pass)</option>
       </select>
       <button class="btn-primary" onclick="startDownload()">Descargar Todo</button>
-      <button class="btn-sec" onclick="openFolder()">📂 Abrir carpeta downloads</button>
+      <button class="btn-sec" onclick="openFolder()">Abrir carpeta downloads</button>
     </div>
+    <div class="shortcuts-hint">Atajos: <strong>Ctrl + Enter</strong> descargar &middot; <strong>/</strong> buscar en biblioteca &middot; <strong>Esc</strong> cerrar paneles</div>
   </div>
 
   <div class="card">
     <div class="status-row">
       <div class="status-bar" id="status">Listo para descargar.</div>
-      <div style="display:flex; gap:8px; align-items:center;">
+      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+        <select id="jobHistorySelect" class="job-history-select" onchange="inspectJobFromHistory()" title="Historial persistente en studio.db">
+          <option value="">&mdash; Tareas en studio.db &mdash;</option>
+        </select>
         <button class="btn-sec" style="padding:6px 12px; font-size:0.82rem;" onclick="clearConsole()">Limpiar consola</button>
-        <button id="btnStop" class="btn-stop" style="padding:6px 12px; font-size:0.82rem;" onclick="stopActiveJob()" disabled>⏹️ Detener</button>
+        <button id="btnStop" class="btn-stop" style="padding:6px 12px; font-size:0.82rem;" onclick="stopActiveJob()" disabled>Detener</button>
       </div>
     </div>
     <div class="console" id="console">Esperando enlaces...</div>
@@ -890,19 +1306,21 @@ def index():
 
   <div class="card">
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; gap:10px; flex-wrap:wrap;">
-      <strong>📁 Biblioteca local (downloads)</strong>
+      <strong>Biblioteca local (downloads)</strong>
       <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
         <button id="f-all" class="btn-filter active" onclick="setFilter('all')">Todos</button>
         <button id="f-General" class="btn-filter" onclick="setFilter('General')">General</button>
         <button id="f-Estudio" class="btn-filter" onclick="setFilter('Estudio')">Estudio</button>
-        <button class="btn-sec" style="padding:6px 12px; font-size:0.82rem;" onclick="toggleArchive()">📜 Historial (<span id="archiveCount">0</span>)</button>
-        <button class="btn-warn" style="padding:6px 12px; font-size:0.82rem;" onclick="clearArchive()">🗑️ Limpiar historial</button>
-        <button class="btn-warn" style="padding:6px 12px; font-size:0.82rem;" onclick="cleanTemp()">🧹 Limpiar temporales</button>
+        <button class="btn-sec" style="padding:6px 12px; font-size:0.82rem;" onclick="runLibraryAudit(true)">Auditar</button>
+        <button class="btn-sec" style="padding:6px 12px; font-size:0.82rem;" onclick="toggleArchive()">Historial (<span id="archiveCount">0</span>)</button>
+        <button class="btn-warn" style="padding:6px 12px; font-size:0.82rem;" onclick="clearArchive()">Limpiar historial</button>
+        <button class="btn-warn" style="padding:6px 12px; font-size:0.82rem;" onclick="cleanTemp()">Limpiar temporales</button>
         <button class="btn-sec" style="padding:6px 12px; font-size:0.82rem;" onclick="loadLibrary()">Actualizar lista</button>
       </div>
     </div>
     <div id="libToast" class="toast-msg"></div>
-    <input type="text" id="searchInput" class="search-box" placeholder="🔍 Buscar por nombre de archivo, podcast, artista o tema..." oninput="renderLibrary()" />
+    <div id="auditBox" class="audit-box"></div>
+    <input type="text" id="searchInput" class="search-box" placeholder="Buscar por nombre de archivo, podcast, artista o tema..." oninput="renderLibrary()" />
     <div class="batch-bar">
       <span id="batchSummary">0 audios en la vista actual.</span>
       <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
@@ -910,7 +1328,7 @@ def index():
           <option value="study">-16 LUFS (Estudio)</option>
           <option value="club">-9.5 LUFS (Club)</option>
         </select>
-        <button class="btn-norm" onclick="normalizeVisibleBatch()">🎚️ Normalizar visibles</button>
+        <button class="btn-norm" onclick="normalizeVisibleBatch()">Normalizar visibles</button>
       </div>
     </div>
     <div id="archiveBox" class="archive-box"></div>
@@ -919,8 +1337,10 @@ def index():
 </div>
 
 <script>
-let pollTimer = null;
+let eventSource = null;
+let pollFallbackTimer = null;
 let activeJobId = null;
+let lastSeenLogId = 0;
 let allFiles = [];
 let visibleFiles = [];
 let allPresets = [];
@@ -937,9 +1357,81 @@ function showToast(msg) {
   }
 }
 
+async function runLibraryAudit(toggleVisible = true) {
+  const box = document.getElementById('auditBox');
+  if (toggleVisible && box.style.display === 'block') {
+    box.style.display = 'none';
+    return;
+  }
+  showToast('Auditando duplicados y archivos temporales...');
+  const res = await fetch('/api/audit');
+  const data = await res.json();
+  if (data.error) return alert(data.error);
+
+  const exact = data.exact_duplicates || [];
+  const similar = data.similar_duplicates || [];
+  const temps = data.temp_files || [];
+  const tiny = data.tiny_files || [];
+
+  let html = `<div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+    <strong>Auditoría de biblioteca (${data.total_media || 0} archivos media)</strong>
+    <button class="btn-sec" style="padding:4px 10px; font-size:0.78rem;" onclick="document.getElementById('auditBox').style.display='none'">Cerrar</button>
+  </div>`;
+
+  if (exact.length) {
+    html += `<div class="audit-group"><strong style="color:#fbbf24;">Duplicados exactos (mismo contenido SHA-256): ${exact.length} grupo(s)</strong>`;
+    for (const g of exact) {
+      html += `<div style="margin-top:6px; color:#94a3b8; font-size:0.78rem;">Hash ${escapeAttr(g.hash_short)}</div>`;
+      for (const it of g.items) {
+        html += `<div class="audit-item">
+          <span>${escapeAttr(it.rel_path)} <span class="badge">${it.size_mb} MB</span></span>
+          <button class="btn-del" onclick="deleteFile('${escapeAttr(it.rel_path)}', '${escapeAttr(it.name)}')">Eliminar</button>
+        </div>`;
+      }
+    }
+    html += `</div>`;
+  }
+
+  if (similar.length) {
+    html += `<div class="audit-group"><strong style="color:#7dd3fc;">Posibles duplicados por título similar: ${similar.length} grupo(s)</strong>`;
+    for (const g of similar) {
+      html += `<div style="margin-top:6px; color:#94a3b8; font-size:0.78rem;">Clave: ${escapeAttr(g.norm_key)}</div>`;
+      for (const it of g.items) {
+        html += `<div class="audit-item">
+          <span>${escapeAttr(it.rel_path)} <span class="badge">${it.size_mb} MB</span></span>
+          <button class="btn-del" onclick="deleteFile('${escapeAttr(it.rel_path)}', '${escapeAttr(it.name)}')">Eliminar</button>
+        </div>`;
+      }
+    }
+    html += `</div>`;
+  }
+
+  if (temps.length || tiny.length) {
+    html += `<div class="audit-group"><strong style="color:#fca5a5;">Temporales (${temps.length}) y archivos &lt; 1 KB (${tiny.length})</strong>`;
+    for (const t of temps) {
+      html += `<div class="audit-item"><span>[Temp] ${escapeAttr(t.rel_path)} (${t.size_mb} MB)</span></div>`;
+    }
+    for (const m of tiny) {
+      html += `<div class="audit-item">
+        <span>[Tiny] ${escapeAttr(m.rel_path)} (${m.size_bytes} B)</span>
+        <button class="btn-del" onclick="deleteFile('${escapeAttr(m.rel_path)}', '${escapeAttr(m.name)}')">Eliminar</button>
+      </div>`;
+    }
+    html += `</div>`;
+  }
+
+  if (!exact.length && !similar.length && !temps.length && !tiny.length) {
+    html += `<div style="margin-top:8px; color:#22c55e;">Biblioteca limpia: no se detectaron duplicados ni residuos.</div>`;
+  }
+
+  box.innerHTML = html;
+  box.style.display = 'block';
+  showToast('Auditoría completada.');
+}
+
 function renderPresetsDropdown(selectedName = '') {
   const sel = document.getElementById('presetSelect');
-  sel.innerHTML = '<option value="">— Seleccionar preset —</option>' + allPresets.map(p => {
+  sel.innerHTML = '<option value="">&mdash; Seleccionar preset &mdash;</option>' + allPresets.map(p => {
     const isSel = selectedName && p.name.toLowerCase() === selectedName.toLowerCase();
     return `<option value="${escapeAttr(p.name)}" ${isSel ? 'selected' : ''}>${escapeAttr(p.name)}</option>`;
   }).join('');
@@ -1059,11 +1551,148 @@ function setFilter(folder) {
   renderLibrary();
 }
 
-function attachJob(jobId) {
+function appendConsoleLine(msg) {
+  const box = document.getElementById('console');
+  if (box.textContent === 'Esperando enlaces...' || box.textContent === 'Consola limpia.') {
+    box.textContent = msg;
+  } else {
+    box.textContent += (box.textContent ? '\n' : '') + msg;
+  }
+  box.scrollTop = box.scrollHeight;
+}
+
+function cleanupStreams() {
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+  if (pollFallbackTimer) {
+    clearInterval(pollFallbackTimer);
+    pollFallbackTimer = null;
+  }
+}
+
+async function finalizeJobView(statusText) {
+  cleanupStreams();
+  activeJobId = null;
+  setStopEnabled(false);
+  if (statusText) {
+    document.getElementById('status').textContent = statusText;
+  }
+  lufsCache = {};
+  await loadJobsHistory();
+  loadLibrary();
+  loadArchiveInfo(false);
+}
+
+async function pollStatusOnce(jobId) {
+  const res = await fetch('/api/status/' + jobId);
+  if (!res.ok) return;
+  const data = await res.json();
+  document.getElementById('status').textContent = data.current || '';
+  if (Array.isArray(data.logs) && data.logs.length) {
+    const box = document.getElementById('console');
+    box.textContent = data.logs.join('\n');
+    box.scrollTop = box.scrollHeight;
+  }
+  if (typeof data.last_log_id === 'number') {
+    lastSeenLogId = Math.max(lastSeenLogId, data.last_log_id);
+  }
+  if (data.status === 'completed' || data.status === 'cancelled' || data.status === 'interrupted') {
+    await finalizeJobView(data.current);
+  }
+}
+
+async function attachJob(jobId, resetConsole = true) {
+  cleanupStreams();
   activeJobId = jobId;
+  lastSeenLogId = 0;
   setStopEnabled(true);
-  if (pollTimer) clearInterval(pollTimer);
-  pollTimer = setInterval(() => checkStatus(jobId), 1000);
+  if (resetConsole) {
+    document.getElementById('console').textContent = '';
+  }
+  await loadJobsHistory(jobId);
+
+  const initialRes = await fetch('/api/status/' + jobId);
+  if (initialRes.ok) {
+    const snap = await initialRes.json();
+    document.getElementById('status').textContent = snap.current || '';
+    if (Array.isArray(snap.logs) && snap.logs.length) {
+      const box = document.getElementById('console');
+      box.textContent = snap.logs.join('\n');
+      box.scrollTop = box.scrollHeight;
+    }
+    if (typeof snap.last_log_id === 'number') {
+      lastSeenLogId = snap.last_log_id;
+    }
+    if (snap.status === 'completed' || snap.status === 'cancelled' || snap.status === 'interrupted') {
+      await finalizeJobView(snap.current);
+      return;
+    }
+  }
+
+  if (typeof EventSource !== 'undefined') {
+    eventSource = new EventSource('/api/stream/' + jobId + '?after_id=' + lastSeenLogId);
+    eventSource.addEventListener('log', (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        if (typeof d.id === 'number') lastSeenLogId = Math.max(lastSeenLogId, d.id);
+        if (d.msg) appendConsoleLine(d.msg);
+      } catch (_) {}
+    });
+    eventSource.addEventListener('state', (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        if (d.current) document.getElementById('status').textContent = d.current;
+      } catch (_) {}
+    });
+    eventSource.addEventListener('done', async (ev) => {
+      let cur = '';
+      try {
+        const d = JSON.parse(ev.data);
+        cur = d.current || '';
+      } catch (_) {}
+      await finalizeJobView(cur);
+    });
+    eventSource.onerror = () => {
+      if (!pollFallbackTimer && activeJobId) {
+        pollFallbackTimer = setInterval(() => pollStatusOnce(jobId), 1500);
+      }
+    };
+  } else {
+    pollFallbackTimer = setInterval(() => pollStatusOnce(jobId), 1000);
+  }
+}
+
+async function loadJobsHistory(selectedId = '') {
+  const res = await fetch('/api/jobs?limit=20');
+  if (!res.ok) return;
+  const data = await res.json();
+  const list = data.jobs || [];
+  const sel = document.getElementById('jobHistorySelect');
+  const currentVal = selectedId || sel.value;
+  sel.innerHTML = '<option value="">&mdash; Tareas en studio.db &mdash;</option>' + list.map(j => {
+    const label = `${j.job_id} &middot; ${j.kind} &middot; ${j.status}`;
+    const isSel = currentVal && j.job_id === currentVal;
+    return `<option value="${escapeAttr(j.job_id)}" ${isSel ? 'selected' : ''}>${escapeAttr(label)}</option>`;
+  }).join('');
+}
+
+async function inspectJobFromHistory() {
+  const jobId = document.getElementById('jobHistorySelect').value;
+  if (!jobId) return;
+  if (activeJobId && activeJobId !== jobId) {
+    cleanupStreams();
+    activeJobId = null;
+    setStopEnabled(false);
+  }
+  const res = await fetch('/api/status/' + jobId);
+  if (!res.ok) return;
+  const snap = await res.json();
+  document.getElementById('status').textContent = `[${jobId}] ${snap.status}: ${snap.current || ''}`;
+  const box = document.getElementById('console');
+  box.textContent = (snap.logs || []).join('\n') || '(Sin líneas de consola registradas)';
+  box.scrollTop = box.scrollHeight;
 }
 
 async function startDownload() {
@@ -1082,7 +1711,7 @@ async function startDownload() {
   if (data.error) return alert(data.error);
 
   document.getElementById('urls').value = '';
-  attachJob(data.job_id);
+  attachJob(data.job_id, true);
 }
 
 async function stopActiveJob() {
@@ -1091,31 +1720,12 @@ async function stopActiveJob() {
   await fetch('/api/cancel/' + activeJobId, {method: 'POST'});
 }
 
-async function checkStatus(jobId) {
-  const res = await fetch('/api/status/' + jobId);
-  const data = await res.json();
-  document.getElementById('status').textContent = data.current || '';
-  const box = document.getElementById('console');
-  box.textContent = (data.logs || []).join('\\n');
-  box.scrollTop = box.scrollHeight;
-
-  if (data.status === 'completed' || data.status === 'cancelled') {
-    clearInterval(pollTimer);
-    pollTimer = null;
-    activeJobId = null;
-    setStopEnabled(false);
-    lufsCache = {};
-    loadLibrary();
-    loadArchiveInfo(false);
-  }
-}
-
 async function measureAudioLufs(relPath) {
   showToast('Midendo sonoridad LUFS...');
   const res = await fetch('/api/analyze-lufs?rel_path=' + encodeURIComponent(relPath));
   const data = await res.json();
   if (data.error) return alert(data.error);
-  lufsCache[relPath] = `${data.integrated_lufs} LUFS · pico ${data.true_peak_dbtp} dBTP`;
+  lufsCache[relPath] = `${data.integrated_lufs} LUFS &middot; pico ${data.true_peak_dbtp} dBTP`;
   showToast(`Medido: ${lufsCache[relPath]}`);
   renderLibrary();
 }
@@ -1134,7 +1744,7 @@ async function normalizeVisibleBatch() {
   });
   const data = await res.json();
   if (data.error) return alert(data.error);
-  attachJob(data.job_id);
+  attachJob(data.job_id, true);
 }
 
 async function moveFile(relPath, idx, name) {
@@ -1185,6 +1795,10 @@ async function deleteFile(relPath, name) {
   delete lufsCache[relPath];
   showToast('Eliminado: ' + name);
   loadLibrary();
+  const auditBox = document.getElementById('auditBox');
+  if (auditBox && auditBox.style.display === 'block') {
+    runLibraryAudit(false);
+  }
 }
 
 async function cleanTemp() {
@@ -1201,7 +1815,7 @@ async function loadArchiveInfo(toggleBox = false) {
   const box = document.getElementById('archiveBox');
   const entries = data.entries || [];
   box.textContent = entries.length
-    ? 'Últimas entradas en historial_descargas.txt:\\n' + entries.join('\\n')
+    ? 'Últimas entradas en historial_descargas.txt:\n' + entries.join('\n')
     : 'historial_descargas.txt está vacío.';
   if (toggleBox) {
     box.style.display = box.style.display === 'block' ? 'none' : 'block';
@@ -1244,7 +1858,7 @@ function renderLibrary() {
 
   const audioCount = visibleFiles.filter(f => f.is_audio).length;
   document.getElementById('batchSummary').textContent =
-    visibleFiles.length + ' archivo(s) visibles · ' + audioCount + ' audio(s) listos para lote.';
+    visibleFiles.length + ' archivo(s) visibles &middot; ' + audioCount + ' audio(s) listos para lote.';
 
   if (!visibleFiles.length) {
     lib.innerHTML = '<div style="color:#94a3b8;">No hay archivos que coincidan con el filtro.</div>';
@@ -1266,7 +1880,7 @@ function renderLibrary() {
           </select>
           <input type="text" id="move-sub-${idx}" class="small-input" placeholder="Subcarpeta" style="display:${defaultRoot === 'study' ? 'inline-block' : 'none'};" />
           <button class="btn-move" onclick="moveFile('${escapeAttr(f.rel_path)}', ${idx}, '${escapeAttr(f.name)}')">Mover</button>
-          <button class="btn-move" onclick="toggleTrimPanel(${idx})">✂️ Recortar</button>
+          <button class="btn-move" onclick="toggleTrimPanel(${idx})">Recortar</button>
           ${f.is_audio ? `
             <button class="btn-move" onclick="measureAudioLufs('${escapeAttr(f.rel_path)}')">Medir LUFS</button>
             <select id="norm-sel-${idx}" class="small-select" title="Perfil para re-normalizar">
@@ -1312,7 +1926,35 @@ async function loadLibrary() {
   renderLibrary();
 }
 
+document.addEventListener('keydown', (ev) => {
+  const tag = (ev.target && ev.target.tagName) ? ev.target.tagName.toLowerCase() : '';
+  const isTyping = tag === 'input' || tag === 'textarea' || tag === 'select';
+
+  if (ev.ctrlKey && !ev.altKey && !ev.metaKey && ev.key === 'Enter') {
+    ev.preventDefault();
+    startDownload();
+    return;
+  }
+
+  if (!isTyping && ev.key === '/') {
+    ev.preventDefault();
+    const search = document.getElementById('searchInput');
+    if (search) {
+      search.focus();
+      search.select();
+    }
+    return;
+  }
+
+  if (ev.key === 'Escape') {
+    document.getElementById('auditBox').style.display = 'none';
+    document.getElementById('archiveBox').style.display = 'none';
+    document.querySelectorAll('.trim-panel').forEach(p => { p.style.display = 'none'; });
+  }
+});
+
 loadPresets();
+loadJobsHistory();
 loadLibrary();
 loadArchiveInfo(false);
 </script>
