@@ -40,6 +40,10 @@ class DownloadRequest(BaseModel):
 class DeleteFileRequest(BaseModel):
     rel_path: str
 
+class NormalizeFileRequest(BaseModel):
+    rel_path: str
+    profile: str = "study"     # study (-16 LUFS) o club (-9.5 LUFS)
+
 def get_full_env():
     env = os.environ.copy()
     extra_paths = [
@@ -255,6 +259,22 @@ def list_library():
     files.sort(key=lambda x: (-x["mtime"], x["name"]))
     return {"files": files[:120]}
 
+@app.post("/api/normalize-file")
+def normalize_existing_file(req: NormalizeFileRequest):
+    if req.profile not in ("study", "club"):
+        return JSONResponse({"error": "Perfil de normalización no válido."}, status_code=400)
+    target = resolve_safe_download_path(req.rel_path)
+    if not target or not target.exists() or not target.is_file():
+        return JSONResponse({"error": "Archivo no encontrado o ruta no válida."}, status_code=404)
+    audio_exts = {".mp3", ".wav", ".flac", ".m4a"}
+    if target.suffix.lower() not in audio_exts:
+        return JSONResponse({"error": "Solo se pueden normalizar archivos de audio."}, status_code=400)
+    logs: list[str] = []
+    ok = normalize_audio_file(target, req.profile, get_full_env(), logs)
+    if not ok:
+        return JSONResponse({"error": logs[-1] if logs else "Error al normalizar."}, status_code=500)
+    return {"ok": True, "profile": req.profile, "message": logs[-1] if logs else "Normalizado."}
+
 @app.post("/api/delete-file")
 def delete_file(req: DeleteFileRequest):
     target = resolve_safe_download_path(req.rel_path)
@@ -278,6 +298,21 @@ def clean_temp():
             except Exception:
                 pass
     return {"ok": True, "removed_count": len(removed), "removed": removed}
+
+@app.get("/api/archive")
+def get_archive():
+    if not ARCHIVE_FILE.exists():
+        return {"count": 0, "entries": []}
+    lines = [ln.strip() for ln in ARCHIVE_FILE.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    return {"count": len(lines), "entries": lines[-40:]}
+
+@app.post("/api/clear-archive")
+def clear_archive():
+    prev_count = 0
+    if ARCHIVE_FILE.exists():
+        prev_count = len([ln for ln in ARCHIVE_FILE.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()])
+        ARCHIVE_FILE.write_text("", encoding="utf-8")
+    return {"ok": True, "cleared_count": prev_count}
 
 @app.post("/api/open-folder")
 def open_folder():
@@ -308,6 +343,8 @@ def index():
   .btn-primary:hover { filter: brightness(1.1); }
   .btn-sec { background: #334155; color: var(--text); }
   .btn-warn { background: #3b2618; color: #fbbf24; border: 1px solid #78350f; }
+  .btn-norm { background: #0c2d48; color: #7dd3fc; border: 1px solid #0369a1; padding: 5px 10px; font-size: 0.8rem; }
+  .btn-norm:hover { background: rgba(56, 189, 248, 0.2); }
   .btn-del { background: transparent; color: var(--red); border: 1px solid #475569; padding: 5px 10px; font-size: 0.8rem; }
   .btn-del:hover { background: rgba(248, 113, 113, 0.14); border-color: var(--red); }
   .btn-filter { background: #0b1120; color: var(--muted); border: 1px solid #334155; padding: 6px 12px; font-size: 0.82rem; }
@@ -322,6 +359,8 @@ def index():
   a.dl-link { color: var(--green); text-decoration: none; font-weight: 600; font-size: 0.9rem; white-space: nowrap; }
   audio { width: 100%; height: 34px; border-radius: 8px; }
   .search-box { width: 100%; box-sizing: border-box; margin-bottom: 12px; padding: 9px 12px; font-size: 0.9rem; }
+  .archive-box { margin-top: 12px; background: #020617; border: 1px solid #334155; border-radius: 10px; padding: 12px; font-family: Consolas, monospace; font-size: 0.82rem; color: #cbd5e1; max-height: 160px; overflow-y: auto; white-space: pre-wrap; display: none; }
+  .norm-select { padding: 4px 8px; font-size: 0.78rem; border-radius: 7px; }
 </style>
 </head>
 <body>
@@ -361,11 +400,14 @@ def index():
         <button id="f-all" class="btn-filter active" onclick="setFilter('all')">Todos</button>
         <button id="f-General" class="btn-filter" onclick="setFilter('General')">General</button>
         <button id="f-Estudio" class="btn-filter" onclick="setFilter('Estudio')">Estudio</button>
+        <button class="btn-sec" style="padding:6px 12px; font-size:0.82rem;" onclick="toggleArchive()">📜 Historial (<span id="archiveCount">0</span>)</button>
+        <button class="btn-warn" style="padding:6px 12px; font-size:0.82rem;" onclick="clearArchive()">🗑️ Limpiar historial</button>
         <button class="btn-warn" style="padding:6px 12px; font-size:0.82rem;" onclick="cleanTemp()">🧹 Limpiar temporales</button>
         <button class="btn-sec" style="padding:6px 12px; font-size:0.82rem;" onclick="loadLibrary()">Actualizar lista</button>
       </div>
     </div>
     <input type="text" id="searchInput" class="search-box" placeholder="🔍 Buscar por nombre de archivo, podcast, artista o tema..." oninput="renderLibrary()" />
+    <div id="archiveBox" class="archive-box"></div>
     <div id="library">Cargando...</div>
   </div>
 </div>
@@ -420,7 +462,25 @@ async function checkStatus(jobId) {
   if (data.status === 'completed') {
     clearInterval(pollTimer);
     loadLibrary();
+    loadArchiveInfo(false);
   }
+}
+
+async function normalizeFile(relPath, idx, name) {
+  const sel = document.getElementById('norm-sel-' + idx);
+  const profile = sel ? sel.value : 'study';
+  const label = profile === 'club' ? '-9.5 LUFS' : '-16 LUFS';
+  if (!confirm('¿Normalizar "' + name + '" a ' + label + '?')) return;
+
+  const res = await fetch('/api/normalize-file', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({rel_path: relPath, profile})
+  });
+  const data = await res.json();
+  if (data.error) return alert(data.error);
+  alert(data.message || ('Normalizado a ' + label));
+  loadLibrary();
 }
 
 async function deleteFile(relPath, name) {
@@ -440,6 +500,33 @@ async function cleanTemp() {
   const data = await res.json();
   alert('Temporales eliminados: ' + (data.removed_count || 0));
   loadLibrary();
+}
+
+async function loadArchiveInfo(toggleBox = false) {
+  const res = await fetch('/api/archive');
+  const data = await res.json();
+  document.getElementById('archiveCount').textContent = data.count || 0;
+  const box = document.getElementById('archiveBox');
+  const entries = data.entries || [];
+  box.textContent = entries.length
+    ? 'Últimas entradas en historial_descargas.txt:\\n' + entries.join('\\n')
+    : 'historial_descargas.txt está vacío.';
+  if (toggleBox) {
+    box.style.display = box.style.display === 'block' ? 'none' : 'block';
+  }
+}
+
+async function toggleArchive() {
+  await loadArchiveInfo(true);
+}
+
+async function clearArchive() {
+  const current = parseInt(document.getElementById('archiveCount').textContent || '0', 10);
+  if (!confirm('¿Vaciar historial_descargas.txt (' + current + ' registros)? Podrás volver a descargar enlaces anteriores.')) return;
+  const res = await fetch('/api/clear-archive', {method: 'POST'});
+  const data = await res.json();
+  await loadArchiveInfo(false);
+  alert('Registros eliminados del historial: ' + (data.cleared_count || 0));
 }
 
 async function openFolder() {
@@ -467,12 +554,19 @@ function renderLibrary() {
     lib.innerHTML = '<div style="color:#94a3b8;">No hay archivos que coincidan con el filtro.</div>';
     return;
   }
-  lib.innerHTML = visible.map(f => `
+  lib.innerHTML = visible.map((f, idx) => `
     <div class="file-row">
       <div class="file-top">
         <div class="file-name"><strong>[${escapeAttr(f.folder)}]</strong> ${escapeAttr(f.name)}</div>
-        <div style="display:flex; gap:10px; align-items:center;">
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
           <span class="badge">${f.size_mb} MB</span>
+          ${f.is_audio ? `
+            <select id="norm-sel-${idx}" class="norm-select" title="Perfil para re-normalizar">
+              <option value="study">-16 LUFS</option>
+              <option value="club">-9.5 LUFS</option>
+            </select>
+            <button class="btn-norm" onclick="normalizeFile('${escapeAttr(f.rel_path)}', ${idx}, '${escapeAttr(f.name)}')">Normalizar</button>
+          ` : ''}
           <a class="dl-link" href="${escapeAttr(f.url)}" download>Guardar</a>
           <button class="btn-del" onclick="deleteFile('${escapeAttr(f.rel_path)}', '${escapeAttr(f.name)}')">Eliminar</button>
         </div>
@@ -490,6 +584,7 @@ async function loadLibrary() {
 }
 
 loadLibrary();
+loadArchiveInfo(false);
 </script>
 </body>
 </html>"""
