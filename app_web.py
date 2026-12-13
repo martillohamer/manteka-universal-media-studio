@@ -1,4 +1,5 @@
-﻿import os
+﻿import json
+import os
 import re
 import shutil
 import subprocess
@@ -19,8 +20,8 @@ ARCHIVE_FILE = BASE_DIR / "historial_descargas.txt"
 
 LOUDNESS_PROFILES = {
     "none": None,
-    "study": ("Estudio -16 LUFS", "loudnorm=I=-16:TP=-1.5:LRA=11"),
-    "club": ("Club -9.5 LUFS", "loudnorm=I=-9.5:TP=-1.0:LRA=9"),
+    "study": ("Estudio -16 LUFS", {"I": "-16", "TP": "-1.5", "LRA": "11"}),
+    "club": ("Club -9.5 LUFS", {"I": "-9.5", "TP": "-1.0", "LRA": "9"}),
 }
 
 AUDIO_EXTS = {".mp3", ".wav", ".flac", ".m4a"}
@@ -65,6 +66,8 @@ def get_full_env():
         r"C:\Python314\Scripts",
     ]
     env["PATH"] = ";".join(extra_paths) + ";" + env.get("PATH", "")
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     return env
 
 def sanitize_subtag(raw_tag: str) -> str:
@@ -120,18 +123,7 @@ def kill_process_tree(proc: subprocess.Popen | None):
 def is_job_cancelled(job_id: str | None) -> bool:
     return bool(job_id and job_id in jobs and jobs[job_id].get("cancel_requested"))
 
-def normalize_audio_file(audio_path: Path, profile_key: str, env: dict, logs: list[str], job_id: str | None = None) -> bool:
-    prof = LOUDNESS_PROFILES.get(profile_key)
-    if not prof or not audio_path.exists():
-        return True
-    label, af_filter = prof
-    temp_path = audio_path.with_name(f".norm_{uuid.uuid4().hex[:6]}_{audio_path.name}")
-    cmd = ["ffmpeg", "-y", "-i", str(audio_path), "-af", af_filter]
-    if audio_path.suffix.lower() == ".mp3":
-        cmd += ["-codec:a", "libmp3lame", "-b:a", "320k"]
-    cmd.append(str(temp_path))
-
-    append_log(job_id, logs, f"🎚️ Aplicando {label} a: {audio_path.name}")
+def run_tracked_process(cmd: list[str], env: dict, job_id: str | None = None, capture_lines: list[str] | None = None) -> int:
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -144,13 +136,76 @@ def normalize_audio_file(audio_path: Path, profile_key: str, env: dict, logs: li
     if job_id and job_id in jobs:
         jobs[job_id]["proc"] = proc
     if proc.stdout:
-        for _ in proc.stdout:
+        for line in proc.stdout:
             if is_job_cancelled(job_id):
                 kill_process_tree(proc)
                 break
-    proc.wait()
+            if capture_lines is not None:
+                capture_lines.append(line)
+    rc = proc.wait()
     if job_id and job_id in jobs:
         jobs[job_id]["proc"] = None
+    return rc
+
+def parse_loudnorm_json(lines: list[str]) -> dict | None:
+    text = "".join(lines)
+    matches = list(re.finditer(r"\{[\s\S]*?\}", text))
+    for m in reversed(matches):
+        try:
+            data = json.loads(m.group(0))
+            if "input_i" in data and "input_tp" in data and "input_lra" in data:
+                return data
+        except Exception:
+            continue
+    return None
+
+def measure_loudness(audio_path: Path, env: dict, job_id: str | None = None) -> tuple[dict | None, bool]:
+    cmd = [
+        "ffmpeg", "-hide_banner", "-nostats", "-i", str(audio_path),
+        "-af", "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json",
+        "-f", "null", "-"
+    ]
+    raw_lines: list[str] = []
+    run_tracked_process(cmd, env, job_id=job_id, capture_lines=raw_lines)
+    if is_job_cancelled(job_id):
+        return None, True
+    return parse_loudnorm_json(raw_lines), False
+
+def normalize_audio_file(audio_path: Path, profile_key: str, env: dict, logs: list[str], job_id: str | None = None) -> bool:
+    prof = LOUDNESS_PROFILES.get(profile_key)
+    if not prof or not audio_path.exists():
+        return True
+    label, target = prof
+
+    append_log(job_id, logs, f"📏 Midiendo sonoridad ({label}) en: {audio_path.name}")
+    measured, cancelled = measure_loudness(audio_path, env, job_id=job_id)
+    if cancelled:
+        append_log(job_id, logs, f"⏹️ Normalización detenida en: {audio_path.name}")
+        return False
+
+    if measured:
+        af_filter = (
+            f"loudnorm=I={target['I']}:TP={target['TP']}:LRA={target['LRA']}:"
+            f"measured_I={measured['input_i']}:measured_LRA={measured['input_lra']}:"
+            f"measured_TP={measured['input_tp']}:measured_thresh={measured.get('input_thresh', '-26.0')}:"
+            f"linear=true:print_format=summary"
+        )
+        append_log(
+            job_id,
+            logs,
+            f"🎚️ Aplicando 2ª pasada {label} (previo {measured['input_i']} LUFS / pico {measured['input_tp']} dBTP) a: {audio_path.name}"
+        )
+    else:
+        af_filter = f"loudnorm=I={target['I']}:TP={target['TP']}:LRA={target['LRA']}"
+        append_log(job_id, logs, f"🎚️ Aplicando {label} a: {audio_path.name}")
+
+    temp_path = audio_path.with_name(f".norm_{uuid.uuid4().hex[:6]}_{audio_path.name}")
+    cmd = ["ffmpeg", "-y", "-i", str(audio_path), "-af", af_filter]
+    if audio_path.suffix.lower() == ".mp3":
+        cmd += ["-codec:a", "libmp3lame", "-b:a", "320k"]
+    cmd.append(str(temp_path))
+
+    rc = run_tracked_process(cmd, env, job_id=job_id)
 
     if is_job_cancelled(job_id):
         if temp_path.exists():
@@ -158,7 +213,7 @@ def normalize_audio_file(audio_path: Path, profile_key: str, env: dict, logs: li
         append_log(job_id, logs, f"⏹️ Normalización detenida en: {audio_path.name}")
         return False
 
-    if proc.returncode == 0 and temp_path.exists() and temp_path.stat().st_size > 0:
+    if rc == 0 and temp_path.exists() and temp_path.stat().st_size > 0:
         shutil.move(str(temp_path), str(audio_path))
         append_log(job_id, logs, f"✅ Normalizado ({label}): {audio_path.name}")
         return True
@@ -367,6 +422,23 @@ def get_status(job_id: str):
         "logs": j["logs"],
     }
 
+@app.get("/api/analyze-lufs")
+def analyze_lufs(rel_path: str):
+    target = resolve_safe_download_path(rel_path)
+    if not target or not target.exists() or not target.is_file():
+        return JSONResponse({"error": "Archivo no encontrado o ruta no válida."}, status_code=404)
+    if target.suffix.lower() not in AUDIO_EXTS:
+        return JSONResponse({"error": "Solo se pueden medir archivos de audio."}, status_code=400)
+    metrics, _ = measure_loudness(target, get_full_env())
+    if not metrics:
+        return JSONResponse({"error": "No se pudo medir LUFS en este archivo."}, status_code=500)
+    return {
+        "ok": True,
+        "integrated_lufs": metrics.get("input_i"),
+        "true_peak_dbtp": metrics.get("input_tp"),
+        "lra": metrics.get("input_lra"),
+    }
+
 @app.get("/api/library")
 def list_library():
     files = []
@@ -515,11 +587,13 @@ def index():
   .console { background: #020617; color: #cbd5e1; font-family: Consolas, monospace; font-size: 0.85rem; padding: 14px; border-radius: 10px; height: 210px; overflow-y: auto; white-space: pre-wrap; border: 1px solid #1e293b; }
   .status-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
   .status-bar { font-weight: 600; color: var(--accent); }
+  .toast-msg { font-size: 0.84rem; color: var(--green); margin-bottom: 10px; min-height: 18px; }
   .file-row { display: flex; flex-direction: column; padding: 12px 0; border-bottom: 1px solid #334155; gap: 8px; }
   .file-row:last-child { border-bottom: none; }
   .file-top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
   .file-name { font-size: 0.92rem; word-break: break-all; }
   .badge { background: #0b1120; color: var(--muted); padding: 4px 8px; border-radius: 6px; font-size: 0.8rem; white-space: nowrap; }
+  .lufs-badge { background: #082f49; color: #7dd3fc; border: 1px solid #0284c7; padding: 4px 8px; border-radius: 6px; font-size: 0.78rem; white-space: nowrap; }
   a.dl-link { color: var(--green); text-decoration: none; font-weight: 600; font-size: 0.9rem; white-space: nowrap; }
   audio { width: 100%; height: 34px; border-radius: 8px; }
   .search-box { width: 100%; box-sizing: border-box; margin-bottom: 10px; padding: 9px 12px; font-size: 0.9rem; }
@@ -544,10 +618,10 @@ def index():
         <option value="mp4">🎬 Video MP4 (Máxima calidad)</option>
       </select>
       <input type="text" id="studyTag" placeholder="Subcarpeta Estudio (ej. Historia, Podcasts)" style="display:none; width: 250px;" />
-      <select id="loudness" title="Perfil de normalización de volumen">
+      <select id="loudness" title="Perfil de normalización de volumen en 2 pasadas">
         <option value="none">⚖️ Volumen: Original</option>
-        <option value="study">🎧 Estudio / Podcast (-16 LUFS)</option>
-        <option value="club">🔊 Club / DJ (-9.5 LUFS)</option>
+        <option value="study">🎧 Estudio / Podcast (-16 LUFS · 2-pass)</option>
+        <option value="club">🔊 Club / DJ (-9.5 LUFS · 2-pass)</option>
       </select>
       <button class="btn-primary" onclick="startDownload()">Descargar Todo</button>
       <button class="btn-sec" onclick="openFolder()">📂 Abrir carpeta downloads</button>
@@ -557,7 +631,10 @@ def index():
   <div class="card">
     <div class="status-row">
       <div class="status-bar" id="status">Listo para descargar.</div>
-      <button id="btnStop" class="btn-stop" style="padding:6px 12px; font-size:0.82rem;" onclick="stopActiveJob()" disabled>⏹️ Detener</button>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <button class="btn-sec" style="padding:6px 12px; font-size:0.82rem;" onclick="clearConsole()">Limpiar consola</button>
+        <button id="btnStop" class="btn-stop" style="padding:6px 12px; font-size:0.82rem;" onclick="stopActiveJob()" disabled>⏹️ Detener</button>
+      </div>
     </div>
     <div class="console" id="console">Esperando enlaces...</div>
   </div>
@@ -575,6 +652,7 @@ def index():
         <button class="btn-sec" style="padding:6px 12px; font-size:0.82rem;" onclick="loadLibrary()">Actualizar lista</button>
       </div>
     </div>
+    <div id="libToast" class="toast-msg"></div>
     <input type="text" id="searchInput" class="search-box" placeholder="🔍 Buscar por nombre de archivo, podcast, artista o tema..." oninput="renderLibrary()" />
     <div class="batch-bar">
       <span id="batchSummary">0 audios en la vista actual.</span>
@@ -596,7 +674,24 @@ let pollTimer = null;
 let activeJobId = null;
 let allFiles = [];
 let visibleFiles = [];
+let lufsCache = {};
 let currentFilter = 'all';
+let toastTimer = null;
+
+function showToast(msg) {
+  const el = document.getElementById('libToast');
+  el.textContent = msg || '';
+  if (toastTimer) clearTimeout(toastTimer);
+  if (msg) {
+    toastTimer = setTimeout(() => { el.textContent = ''; }, 4000);
+  }
+}
+
+function clearConsole() {
+  if (activeJobId) return;
+  document.getElementById('console').textContent = 'Consola limpia.';
+  document.getElementById('status').textContent = 'Listo para descargar.';
+}
 
 function setStopEnabled(enabled) {
   document.getElementById('btnStop').disabled = !enabled;
@@ -667,9 +762,20 @@ async function checkStatus(jobId) {
     pollTimer = null;
     activeJobId = null;
     setStopEnabled(false);
+    lufsCache = {};
     loadLibrary();
     loadArchiveInfo(false);
   }
+}
+
+async function measureAudioLufs(relPath) {
+  showToast('Midendo sonoridad LUFS...');
+  const res = await fetch('/api/analyze-lufs?rel_path=' + encodeURIComponent(relPath));
+  const data = await res.json();
+  if (data.error) return alert(data.error);
+  lufsCache[relPath] = `${data.integrated_lufs} LUFS · pico ${data.true_peak_dbtp} dBTP`;
+  showToast(`Medido: ${lufsCache[relPath]}`);
+  renderLibrary();
 }
 
 async function normalizeVisibleBatch() {
@@ -677,7 +783,7 @@ async function normalizeVisibleBatch() {
   if (!audios.length) return alert('No hay archivos de audio en el filtro actual.');
   const profile = document.getElementById('batchProfile').value;
   const label = profile === 'club' ? '-9.5 LUFS' : '-16 LUFS';
-  if (!confirm('¿Normalizar ' + audios.length + ' audio(s) visibles a ' + label + '?')) return;
+  if (!confirm('¿Normalizar en 2 pasadas ' + audios.length + ' audio(s) visibles a ' + label + '?')) return;
 
   const res = await fetch('/api/normalize-batch', {
     method: 'POST',
@@ -699,6 +805,11 @@ async function moveFile(relPath, idx, name) {
   });
   const data = await res.json();
   if (data.error) return alert(data.error);
+  if (lufsCache[relPath] && data.rel_path) {
+    lufsCache[data.rel_path] = lufsCache[relPath];
+    delete lufsCache[relPath];
+  }
+  showToast(data.message || ('Movido: ' + name));
   loadLibrary();
 }
 
@@ -706,7 +817,7 @@ async function normalizeFile(relPath, idx, name) {
   const sel = document.getElementById('norm-sel-' + idx);
   const profile = sel ? sel.value : 'study';
   const label = profile === 'club' ? '-9.5 LUFS' : '-16 LUFS';
-  if (!confirm('¿Normalizar "' + name + '" a ' + label + '?')) return;
+  if (!confirm('¿Normalizar en 2 pasadas "' + name + '" a ' + label + '?')) return;
 
   const res = await fetch('/api/normalize-file', {
     method: 'POST',
@@ -715,7 +826,8 @@ async function normalizeFile(relPath, idx, name) {
   });
   const data = await res.json();
   if (data.error) return alert(data.error);
-  alert(data.message || ('Normalizado a ' + label));
+  delete lufsCache[relPath];
+  showToast(data.message || ('Normalizado a ' + label));
   loadLibrary();
 }
 
@@ -728,13 +840,15 @@ async function deleteFile(relPath, name) {
   });
   const data = await res.json();
   if (data.error) return alert(data.error);
+  delete lufsCache[relPath];
+  showToast('Eliminado: ' + name);
   loadLibrary();
 }
 
 async function cleanTemp() {
   const res = await fetch('/api/clean-temp', {method: 'POST'});
   const data = await res.json();
-  alert('Temporales eliminados: ' + (data.removed_count || 0));
+  showToast('Temporales eliminados: ' + (data.removed_count || 0));
   loadLibrary();
 }
 
@@ -762,7 +876,7 @@ async function clearArchive() {
   const res = await fetch('/api/clear-archive', {method: 'POST'});
   const data = await res.json();
   await loadArchiveInfo(false);
-  alert('Registros eliminados del historial: ' + (data.cleared_count || 0));
+  showToast('Registros eliminados del historial: ' + (data.cleared_count || 0));
 }
 
 async function openFolder() {
@@ -796,11 +910,13 @@ function renderLibrary() {
   }
   lib.innerHTML = visibleFiles.map((f, idx) => {
     const defaultRoot = f.is_study ? 'general' : 'study';
+    const lufsText = lufsCache[f.rel_path];
     return `
     <div class="file-row">
       <div class="file-top">
         <div class="file-name"><strong>[${escapeAttr(f.folder)}]</strong> ${escapeAttr(f.name)}</div>
         <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+          ${lufsText ? `<span class="lufs-badge">${escapeAttr(lufsText)}</span>` : ''}
           <span class="badge">${f.size_mb} MB</span>
           <select id="move-root-${idx}" class="small-select" onchange="toggleMoveSubtag(${idx})" title="Carpeta destino">
             <option value="study" ${defaultRoot === 'study' ? 'selected' : ''}>Estudio</option>
@@ -809,6 +925,7 @@ function renderLibrary() {
           <input type="text" id="move-sub-${idx}" class="small-input" placeholder="Subcarpeta" style="display:${defaultRoot === 'study' ? 'inline-block' : 'none'};" />
           <button class="btn-move" onclick="moveFile('${escapeAttr(f.rel_path)}', ${idx}, '${escapeAttr(f.name)}')">Mover</button>
           ${f.is_audio ? `
+            <button class="btn-move" onclick="measureAudioLufs('${escapeAttr(f.rel_path)}')">Medir LUFS</button>
             <select id="norm-sel-${idx}" class="small-select" title="Perfil para re-normalizar">
               <option value="study">-16 LUFS</option>
               <option value="club">-9.5 LUFS</option>
