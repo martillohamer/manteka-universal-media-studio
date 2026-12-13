@@ -136,10 +136,11 @@ def get_status(job_id: str):
 @app.get("/api/library")
 def list_library():
     files = []
-    exts = {".mp3", ".wav", ".flac", ".m4a", ".mp4", ".webm"}
+    audio_exts = {".mp3", ".wav", ".flac", ".m4a"}
+    all_exts = audio_exts | {".mp4", ".webm"}
     for root_dir in (STUDY_DIR, DOWNLOAD_DIR):
         for f in sorted(root_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-            if f.is_file() and f.suffix.lower() in exts:
+            if f.is_file() and f.suffix.lower() in all_exts:
                 rel = f.relative_to(DOWNLOAD_DIR).as_posix()
                 folder_tag = "Estudio" if f.parent == STUDY_DIR else "General"
                 size_mb = round(f.stat().st_size / (1024 * 1024), 2)
@@ -147,10 +148,11 @@ def list_library():
                     "name": f.name,
                     "folder": folder_tag,
                     "size_mb": size_mb,
+                    "is_audio": f.suffix.lower() in audio_exts,
                     "url": f"/files/{rel}"
                 })
     files.sort(key=lambda x: x["name"])
-    return {"files": files[:60]}
+    return {"files": files[:80]}
 
 @app.post("/api/open-folder")
 def open_folder():
@@ -179,13 +181,17 @@ def index():
   .btn-primary { background: var(--accent); color: #0f172a; }
   .btn-primary:hover { filter: brightness(1.1); }
   .btn-sec { background: #334155; color: var(--text); }
+  .btn-filter { background: #0b1120; color: var(--muted); border: 1px solid #334155; padding: 6px 12px; font-size: 0.82rem; }
+  .btn-filter.active { background: var(--accent); color: #0f172a; border-color: var(--accent); }
   .console { background: #020617; color: #cbd5e1; font-family: Consolas, monospace; font-size: 0.85rem; padding: 14px; border-radius: 10px; height: 220px; overflow-y: auto; white-space: pre-wrap; border: 1px solid #1e293b; }
   .status-bar { font-weight: 600; color: var(--accent); margin-bottom: 8px; }
-  .file-row { display: flex; justify-content: space-between; align-items: center; padding: 10px 0; border-bottom: 1px solid #334155; gap: 12px; }
+  .file-row { display: flex; flex-direction: column; padding: 12px 0; border-bottom: 1px solid #334155; gap: 8px; }
   .file-row:last-child { border-bottom: none; }
+  .file-top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
   .file-name { font-size: 0.92rem; word-break: break-all; }
   .badge { background: #0b1120; color: var(--muted); padding: 4px 8px; border-radius: 6px; font-size: 0.8rem; white-space: nowrap; }
   a.dl-link { color: var(--green); text-decoration: none; font-weight: 600; font-size: 0.9rem; white-space: nowrap; }
+  audio { width: 100%; height: 34px; border-radius: 8px; }
 </style>
 </head>
 <body>
@@ -213,9 +219,14 @@ def index():
   </div>
 
   <div class="card">
-    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; gap:10px; flex-wrap:wrap;">
       <strong>📁 Biblioteca local (downloads)</strong>
-      <button class="btn-sec" style="padding:6px 12px; font-size:0.82rem;" onclick="loadLibrary()">Actualizar lista</button>
+      <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+        <button id="f-all" class="btn-filter active" onclick="setFilter('all')">Todos</button>
+        <button id="f-General" class="btn-filter" onclick="setFilter('General')">General</button>
+        <button id="f-Estudio" class="btn-filter" onclick="setFilter('Estudio')">Estudio</button>
+        <button class="btn-sec" style="padding:6px 12px; font-size:0.82rem;" onclick="loadLibrary()">Actualizar lista</button>
+      </div>
     </div>
     <div id="library">Cargando...</div>
   </div>
@@ -223,6 +234,17 @@ def index():
 
 <script>
 let pollTimer = null;
+let allFiles = [];
+let currentFilter = 'all';
+
+function setFilter(folder) {
+  currentFilter = folder;
+  for (const id of ['f-all', 'f-General', 'f-Estudio']) {
+    document.getElementById(id).classList.remove('active');
+  }
+  document.getElementById('f-' + folder).classList.add('active');
+  renderLibrary();
+}
 
 async function startDownload() {
   const urls = document.getElementById('urls').value;
@@ -260,23 +282,35 @@ async function openFolder() {
   await fetch('/api/open-folder', {method: 'POST'});
 }
 
+function renderLibrary() {
+  const lib = document.getElementById('library');
+  const visible = currentFilter === 'all'
+    ? allFiles
+    : allFiles.filter(f => f.folder === currentFilter);
+
+  if (!visible.length) {
+    lib.innerHTML = '<div style="color:#94a3b8;">No hay archivos en esta vista.</div>';
+    return;
+  }
+  lib.innerHTML = visible.map(f => `
+    <div class="file-row">
+      <div class="file-top">
+        <div class="file-name"><strong>[${f.folder}]</strong> ${f.name}</div>
+        <div style="display:flex; gap:10px; align-items:center;">
+          <span class="badge">${f.size_mb} MB</span>
+          <a class="dl-link" href="${f.url}" download>Guardar</a>
+        </div>
+      </div>
+      ${f.is_audio ? `<audio controls preload="none" src="${f.url}"></audio>` : ''}
+    </div>
+  `).join('');
+}
+
 async function loadLibrary() {
   const res = await fetch('/api/library');
   const data = await res.json();
-  const lib = document.getElementById('library');
-  if (!data.files.length) {
-    lib.innerHTML = '<div style="color:#94a3b8;">Aún no hay archivos en downloads.</div>';
-    return;
-  }
-  lib.innerHTML = data.files.map(f => `
-    <div class="file-row">
-      <div class="file-name"><strong>[${f.folder}]</strong> ${f.name}</div>
-      <div style="display:flex; gap:10px; align-items:center;">
-        <span class="badge">${f.size_mb} MB</span>
-        <a class="dl-link" href="${f.url}" download>Guardar</a>
-      </div>
-    </div>
-  `).join('');
+  allFiles = data.files || [];
+  renderLibrary();
 }
 
 loadLibrary();
