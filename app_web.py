@@ -17,6 +17,7 @@ STUDY_DIR = (DOWNLOAD_DIR / "Estudio").resolve()
 DOWNLOAD_DIR.mkdir(exist_ok=True)
 STUDY_DIR.mkdir(exist_ok=True)
 ARCHIVE_FILE = BASE_DIR / "historial_descargas.txt"
+PRESETS_FILE = BASE_DIR / "presets.json"
 
 LOUDNESS_PROFILES = {
     "none": None,
@@ -24,6 +25,34 @@ LOUDNESS_PROFILES = {
     "club": ("Club -9.5 LUFS", {"I": "-9.5", "TP": "-1.0", "LRA": "9"}),
 }
 
+DEFAULT_PRESETS = [
+    {
+        "name": "Estudio / Voz (-16 LUFS)",
+        "mode": "study",
+        "loudness": "study",
+        "study_tag": "Estudio",
+    },
+    {
+        "name": "DJ / Club (-9.5 LUFS)",
+        "mode": "mp3",
+        "loudness": "club",
+        "study_tag": "",
+    },
+    {
+        "name": "WAV Sin Pérdida (Original)",
+        "mode": "wav",
+        "loudness": "none",
+        "study_tag": "",
+    },
+    {
+        "name": "Video MP4 Rápido",
+        "mode": "mp4",
+        "loudness": "none",
+        "study_tag": "",
+    },
+]
+
+VALID_MODES = {"mp3", "study", "wav", "mp4"}
 AUDIO_EXTS = {".mp3", ".wav", ".flac", ".m4a"}
 ALL_MEDIA_EXTS = AUDIO_EXTS | {".mp4", ".webm"}
 TEMP_PREFIXES = (".norm_",)
@@ -39,6 +68,15 @@ class DownloadRequest(BaseModel):
     mode: str = "mp3"          # mp3, wav, mp4, study
     loudness: str = "none"     # none, study, club
     study_tag: str = ""        # opcional: Historia, Podcasts, Audiolibros...
+
+class PresetSaveRequest(BaseModel):
+    name: str
+    mode: str = "mp3"
+    loudness: str = "none"
+    study_tag: str = ""
+
+class PresetDeleteRequest(BaseModel):
+    name: str
 
 class DeleteFileRequest(BaseModel):
     rel_path: str
@@ -74,6 +112,51 @@ def sanitize_subtag(raw_tag: str) -> str:
     cleaned = re.sub(r'[\\/:*?"<>|]+', "", (raw_tag or "").strip())
     cleaned = re.sub(r"\s+", " ", cleaned).strip(". ")
     return cleaned[:40]
+
+def normalize_preset_item(item: dict) -> dict | None:
+    if not isinstance(item, dict):
+        return None
+    name = re.sub(r"\s+", " ", str(item.get("name") or "").strip())[:50]
+    if not name:
+        return None
+    mode = str(item.get("mode") or "mp3")
+    if mode not in VALID_MODES:
+        mode = "mp3"
+    loudness = str(item.get("loudness") or "none")
+    if loudness not in LOUDNESS_PROFILES:
+        loudness = "none"
+    study_tag = sanitize_subtag(str(item.get("study_tag") or ""))
+    return {
+        "name": name,
+        "mode": mode,
+        "loudness": loudness,
+        "study_tag": study_tag,
+    }
+
+def load_presets() -> list[dict]:
+    if not PRESETS_FILE.exists():
+        save_presets(DEFAULT_PRESETS)
+        return [dict(p) for p in DEFAULT_PRESETS]
+    try:
+        raw = json.loads(PRESETS_FILE.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            return [dict(p) for p in DEFAULT_PRESETS]
+        cleaned = []
+        seen = set()
+        for item in raw:
+            norm = normalize_preset_item(item)
+            if norm and norm["name"].lower() not in seen:
+                seen.add(norm["name"].lower())
+                cleaned.append(norm)
+        return cleaned
+    except Exception:
+        return [dict(p) for p in DEFAULT_PRESETS]
+
+def save_presets(presets: list[dict]):
+    PRESETS_FILE.write_text(
+        json.dumps(presets, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
 
 def resolve_safe_download_path(rel_path: str) -> Path | None:
     candidate = (DOWNLOAD_DIR / rel_path).resolve()
@@ -361,11 +444,45 @@ def run_batch_normalize_job(job_id: str, rel_paths: list[str], profile: str):
         jobs[job_id]["status"] = "completed"
         jobs[job_id]["current"] = f"Normalización por lote finalizada ({ok_count}/{total} audios)."
 
+@app.get("/api/presets")
+def get_presets():
+    return {"presets": load_presets()}
+
+@app.post("/api/presets")
+def upsert_preset(req: PresetSaveRequest):
+    norm = normalize_preset_item(req.model_dump())
+    if not norm:
+        return JSONResponse({"error": "Escribe un nombre válido para el preset."}, status_code=400)
+    presets = load_presets()
+    replaced = False
+    for i, p in enumerate(presets):
+        if p["name"].lower() == norm["name"].lower():
+            presets[i] = norm
+            replaced = True
+            break
+    if not replaced:
+        presets.append(norm)
+    save_presets(presets)
+    return {"ok": True, "presets": presets, "saved": norm}
+
+@app.post("/api/presets/delete")
+def delete_preset(req: PresetDeleteRequest):
+    target_name = (req.name or "").strip().lower()
+    if not target_name:
+        return JSONResponse({"error": "Selecciona un preset para eliminar."}, status_code=400)
+    presets = load_presets()
+    filtered = [p for p in presets if p["name"].lower() != target_name]
+    if len(filtered) == len(presets):
+        return JSONResponse({"error": "Preset no encontrado."}, status_code=404)
+    save_presets(filtered)
+    return {"ok": True, "presets": filtered}
+
 @app.post("/api/download")
 def start_download(req: DownloadRequest, background_tasks: BackgroundTasks):
     lines = [u.strip() for u in req.urls.splitlines() if u.strip() and not u.strip().startswith("#")]
     if not lines:
         return JSONResponse({"error": "No has introducido ninguna URL válida."}, status_code=400)
+    mode = req.mode if req.mode in VALID_MODES else "mp3"
     loudness = req.loudness if req.loudness in LOUDNESS_PROFILES else "none"
     study_tag = sanitize_subtag(req.study_tag)
     job_id = str(uuid.uuid4())[:8]
@@ -376,7 +493,7 @@ def start_download(req: DownloadRequest, background_tasks: BackgroundTasks):
         "cancel_requested": False,
         "proc": None,
     }
-    background_tasks.add_task(run_download_job, job_id, lines, req.mode, loudness, study_tag)
+    background_tasks.add_task(run_download_job, job_id, lines, mode, loudness, study_tag)
     return {"job_id": job_id}
 
 @app.post("/api/normalize-batch")
@@ -565,6 +682,8 @@ def index():
   .sub { color: var(--muted); margin-bottom: 20px; font-size: 0.95rem; }
   .card { background: var(--card); border-radius: 14px; padding: 20px; margin-bottom: 20px; box-shadow: 0 10px 25px rgba(0,0,0,0.3); }
   textarea { width: 100%; height: 120px; background: #0b1120; color: var(--text); border: 1px solid #334155; border-radius: 10px; padding: 12px; font-size: 0.95rem; box-sizing: border-box; resize: vertical; }
+  .preset-bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; padding: 10px 12px; background: #0b1120; border: 1px solid #334155; border-radius: 10px; }
+  .preset-label { font-size: 0.84rem; color: var(--muted); font-weight: 600; }
   .controls { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 14px; align-items: center; }
   select, input[type="text"], button { padding: 11px 16px; border-radius: 10px; border: none; font-size: 0.92rem; font-weight: 600; cursor: pointer; }
   select, input[type="text"] { background: #0b1120; color: var(--text); border: 1px solid #334155; }
@@ -601,6 +720,8 @@ def index():
   .archive-box { margin-top: 10px; margin-bottom: 12px; background: #020617; border: 1px solid #334155; border-radius: 10px; padding: 12px; font-family: Consolas, monospace; font-size: 0.82rem; color: #cbd5e1; max-height: 160px; overflow-y: auto; white-space: pre-wrap; display: none; }
   .small-select { padding: 4px 8px; font-size: 0.78rem; border-radius: 7px; }
   .small-input { padding: 4px 8px; font-size: 0.78rem; border-radius: 7px; width: 120px; }
+  .preset-select { padding: 7px 10px; font-size: 0.84rem; border-radius: 8px; min-width: 210px; }
+  .preset-input { padding: 7px 10px; font-size: 0.84rem; border-radius: 8px; width: 180px; }
 </style>
 </head>
 <body>
@@ -609,6 +730,16 @@ def index():
   <div class="sub">YouTube • Spotify • SoundCloud • Mixcloud • Bandcamp • TikTok • Instagram • Estudio &amp; Podcasts</div>
 
   <div class="card">
+    <div class="preset-bar">
+      <span class="preset-label">⚡ Presets:</span>
+      <select id="presetSelect" class="preset-select" onchange="applySelectedPreset()" title="Cargar preset guardado">
+        <option value="">— Seleccionar preset —</option>
+      </select>
+      <input type="text" id="presetName" class="preset-input" placeholder="Nombre del preset..." />
+      <button class="btn-sec" style="padding:7px 12px; font-size:0.82rem;" onclick="saveCurrentPreset()">💾 Guardar preset</button>
+      <button class="btn-del" style="padding:7px 12px; font-size:0.82rem;" onclick="deleteSelectedPreset()">Borrar preset</button>
+    </div>
+
     <textarea id="urls" placeholder="Pega uno o varios enlaces aquí (uno por línea)..."></textarea>
     <div class="controls">
       <select id="mode" onchange="toggleStudyTag()">
@@ -674,6 +805,7 @@ let pollTimer = null;
 let activeJobId = null;
 let allFiles = [];
 let visibleFiles = [];
+let allPresets = [];
 let lufsCache = {};
 let currentFilter = 'all';
 let toastTimer = null;
@@ -685,6 +817,73 @@ function showToast(msg) {
   if (msg) {
     toastTimer = setTimeout(() => { el.textContent = ''; }, 4000);
   }
+}
+
+function renderPresetsDropdown(selectedName = '') {
+  const sel = document.getElementById('presetSelect');
+  sel.innerHTML = '<option value="">— Seleccionar preset —</option>' + allPresets.map(p => {
+    const isSel = selectedName && p.name.toLowerCase() === selectedName.toLowerCase();
+    return `<option value="${escapeAttr(p.name)}" ${isSel ? 'selected' : ''}>${escapeAttr(p.name)}</option>`;
+  }).join('');
+}
+
+async function loadPresets(selectedName = '') {
+  const res = await fetch('/api/presets');
+  const data = await res.json();
+  allPresets = data.presets || [];
+  renderPresetsDropdown(selectedName);
+}
+
+function applySelectedPreset() {
+  const name = document.getElementById('presetSelect').value;
+  if (!name) return;
+  const preset = allPresets.find(p => p.name === name);
+  if (!preset) return;
+  document.getElementById('presetName').value = preset.name;
+  document.getElementById('mode').value = preset.mode || 'mp3';
+  document.getElementById('loudness').value = preset.loudness || 'none';
+  document.getElementById('studyTag').value = preset.study_tag || '';
+  toggleStudyTag();
+  showToast('Preset aplicado: ' + preset.name);
+}
+
+async function saveCurrentPreset() {
+  const name = (document.getElementById('presetName').value || document.getElementById('presetSelect').value || '').trim();
+  if (!name) return alert('Escribe un nombre para guardar el preset.');
+  const mode = document.getElementById('mode').value;
+  const loudness = document.getElementById('loudness').value;
+  const study_tag = document.getElementById('studyTag').value;
+
+  const res = await fetch('/api/presets', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({name, mode, loudness, study_tag})
+  });
+  const data = await res.json();
+  if (data.error) return alert(data.error);
+  allPresets = data.presets || [];
+  const savedName = data.saved ? data.saved.name : name;
+  document.getElementById('presetName').value = savedName;
+  renderPresetsDropdown(savedName);
+  showToast('Preset guardado: ' + savedName);
+}
+
+async function deleteSelectedPreset() {
+  const name = (document.getElementById('presetSelect').value || document.getElementById('presetName').value || '').trim();
+  if (!name) return alert('Selecciona o escribe el nombre del preset a borrar.');
+  if (!confirm('¿Eliminar el preset "' + name + '"?')) return;
+
+  const res = await fetch('/api/presets/delete', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({name})
+  });
+  const data = await res.json();
+  if (data.error) return alert(data.error);
+  allPresets = data.presets || [];
+  document.getElementById('presetName').value = '';
+  renderPresetsDropdown('');
+  showToast('Preset eliminado: ' + name);
 }
 
 function clearConsole() {
@@ -948,6 +1147,7 @@ async function loadLibrary() {
   renderLibrary();
 }
 
+loadPresets();
 loadLibrary();
 loadArchiveInfo(false);
 </script>
