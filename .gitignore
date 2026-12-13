@@ -1,36 +1,6 @@
-# Ignore binaries and executables
-*.exe
-*.dll
-
-# Ignore build and output directories
-bin/
-build/
-dist/
-
-# Ignore Go dependency management files
-vendor/
-
-# Ignore system files
-.DS_Store
-Thumbs.db
-*.log
-
-# Ignore IDE and editor configuration files
-.vscode/
-.idea/
-*.iml
-
-# Ignore sensitive or custom configuration
+﻿downloads/
+historial_descargas.txt
+UniversalDownloader.exe
+__pycache__/
+*.pyc
 .env
-*.secret
-
-# Ignore downloads
-downloads/
-
-# Ignore any custom temporary files
-*.tmp
-*.swp
-
-# Ignore executable tools
-yt-dlp.exe
-ffmpeg.exe
