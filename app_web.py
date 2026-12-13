@@ -54,8 +54,9 @@ DEFAULT_PRESETS = [
 
 VALID_MODES = {"mp3", "study", "wav", "mp4"}
 AUDIO_EXTS = {".mp3", ".wav", ".flac", ".m4a"}
-ALL_MEDIA_EXTS = AUDIO_EXTS | {".mp4", ".webm"}
-TEMP_PREFIXES = (".norm_",)
+VIDEO_EXTS = {".mp4", ".webm"}
+ALL_MEDIA_EXTS = AUDIO_EXTS | VIDEO_EXTS
+TEMP_PREFIXES = (".norm_", ".trim_")
 TEMP_SUFFIXES = (".part", ".ytdl", ".temp", ".tmp")
 
 app = FastAPI(title="Manteka Universal Media Studio")
@@ -77,6 +78,14 @@ class PresetSaveRequest(BaseModel):
 
 class PresetDeleteRequest(BaseModel):
     name: str
+
+class TrimMediaRequest(BaseModel):
+    rel_path: str
+    start_time: str = "0"
+    end_time: str = ""
+    output_format: str = "auto"  # auto, mp3, wav, mp4
+    dest_root: str = "same"      # same, study, general
+    study_tag: str = ""
 
 class DeleteFileRequest(BaseModel):
     rel_path: str
@@ -112,6 +121,39 @@ def sanitize_subtag(raw_tag: str) -> str:
     cleaned = re.sub(r'[\\/:*?"<>|]+', "", (raw_tag or "").strip())
     cleaned = re.sub(r"\s+", " ", cleaned).strip(". ")
     return cleaned[:40]
+
+def parse_timecode_seconds(raw: str) -> float | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d+(\.\d+)?", s):
+        val = float(s)
+        return val if val >= 0 else None
+    parts = s.split(":")
+    if len(parts) not in (2, 3):
+        return None
+    try:
+        if len(parts) == 2:
+            mins = int(parts[0])
+            secs = float(parts[1])
+            if mins < 0 or secs < 0 or secs >= 60:
+                return None
+            return mins * 60.0 + secs
+        hours = int(parts[0])
+        mins = int(parts[1])
+        secs = float(parts[2])
+        if hours < 0 or mins < 0 or mins >= 60 or secs < 0 or secs >= 60:
+            return None
+        return hours * 3600.0 + mins * 60.0 + secs
+    except ValueError:
+        return None
+
+def format_hms(seconds: float) -> str:
+    total_ms = int(round(seconds * 1000))
+    hours, rem_ms = divmod(total_ms, 3_600_000)
+    mins, rem_ms = divmod(rem_ms, 60_000)
+    secs = rem_ms / 1000.0
+    return f"{hours:02d}:{mins:02d}:{secs:06.3f}".replace(".", "_")
 
 def normalize_preset_item(item: dict) -> dict | None:
     if not isinstance(item, dict):
@@ -164,7 +206,9 @@ def resolve_safe_download_path(rel_path: str) -> Path | None:
         return None
     return candidate
 
-def resolve_target_dir(dest_root: str, study_tag: str) -> Path:
+def resolve_target_dir(dest_root: str, study_tag: str, fallback_dir: Path | None = None) -> Path:
+    if dest_root == "same" and fallback_dir:
+        return fallback_dir
     safe_tag = sanitize_subtag(study_tag)
     if dest_root == "study":
         target_dir = (STUDY_DIR / safe_tag).resolve() if safe_tag else STUDY_DIR
@@ -477,6 +521,77 @@ def delete_preset(req: PresetDeleteRequest):
     save_presets(filtered)
     return {"ok": True, "presets": filtered}
 
+@app.post("/api/trim-file")
+def trim_media_file(req: TrimMediaRequest):
+    src = resolve_safe_download_path(req.rel_path)
+    if not src or not src.exists() or not src.is_file():
+        return JSONResponse({"error": "Archivo no encontrado o ruta no válida."}, status_code=404)
+    src_ext = src.suffix.lower()
+    if src_ext not in ALL_MEDIA_EXTS:
+        return JSONResponse({"error": "Formato de archivo no soportado para recorte."}, status_code=400)
+
+    start_sec = parse_timecode_seconds(req.start_time)
+    if start_sec is None:
+        return JSONResponse({"error": "Marca de inicio no válida (usa segundos o MM:SS / HH:MM:SS)."}, status_code=400)
+
+    end_sec = None
+    if (req.end_time or "").strip():
+        end_sec = parse_timecode_seconds(req.end_time)
+        if end_sec is None:
+            return JSONResponse({"error": "Marca de fin no válida (usa segundos o MM:SS / HH:MM:SS)."}, status_code=400)
+        if end_sec <= start_sec:
+            return JSONResponse({"error": "La marca de fin debe ser mayor que la de inicio."}, status_code=400)
+
+    fmt = (req.output_format or "auto").strip().lower()
+    if fmt == "auto":
+        out_ext = src_ext if src_ext in {".mp3", ".wav", ".mp4"} else ".mp3"
+    elif fmt in {"mp3", "wav", "mp4"}:
+        if fmt == "mp4" and src_ext not in VIDEO_EXTS:
+            return JSONResponse({"error": "Solo se puede exportar a MP4 desde un archivo de vídeo."}, status_code=400)
+        out_ext = f".{fmt}"
+    else:
+        return JSONResponse({"error": "Formato de salida no válido."}, status_code=400)
+
+    dest_dir = resolve_target_dir(req.dest_root, req.study_tag, fallback_dir=src.parent)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    tag_start = format_hms(start_sec)
+    tag_end = format_hms(end_sec) if end_sec is not None else "fin"
+    base_name = f"{src.stem}_trim_{tag_start}_a_{tag_end}{out_ext}"
+    dst = (dest_dir / base_name).resolve()
+    if dst.exists():
+        dst = dest_dir / f"{src.stem}_trim_{tag_start}_a_{tag_end}_{uuid.uuid4().hex[:4]}{out_ext}"
+
+    temp_dst = dest_dir / f".trim_{uuid.uuid4().hex[:6]}_{dst.name}"
+    cmd = ["ffmpeg", "-y", "-ss", f"{start_sec:.3f}"]
+    if end_sec is not None:
+        cmd += ["-t", f"{(end_sec - start_sec):.3f}"]
+    cmd += ["-i", str(src)]
+
+    if out_ext == ".mp3":
+        cmd += ["-vn", "-codec:a", "libmp3lame", "-b:a", "320k"]
+    elif out_ext == ".wav":
+        cmd += ["-vn", "-codec:a", "pcm_s16le"]
+    else:  # .mp4
+        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+
+    cmd.append(str(temp_dst))
+    rc = run_tracked_process(cmd, get_full_env())
+
+    if rc != 0 or not temp_dst.exists() or temp_dst.stat().st_size == 0:
+        if temp_dst.exists():
+            temp_dst.unlink(missing_ok=True)
+        return JSONResponse({"error": "FFmpeg no pudo completar el recorte/extracción."}, status_code=500)
+
+    shutil.move(str(temp_dst), str(dst))
+    new_rel = dst.relative_to(DOWNLOAD_DIR).as_posix()
+    return {
+        "ok": True,
+        "rel_path": new_rel,
+        "name": dst.name,
+        "message": f"Generado: downloads/{new_rel}",
+    }
+
 @app.post("/api/download")
 def start_download(req: DownloadRequest, background_tasks: BackgroundTasks):
     lines = [u.strip() for u in req.urls.splitlines() if u.strip() and not u.strip().startswith("#")]
@@ -579,6 +694,7 @@ def list_library():
                 "is_study": folder_tag.startswith("Estudio"),
                 "size_mb": size_mb,
                 "is_audio": f.suffix.lower() in AUDIO_EXTS,
+                "is_video": f.suffix.lower() in VIDEO_EXTS,
                 "url": f"/files/{rel}",
                 "mtime": f.stat().st_mtime,
             })
@@ -715,11 +831,13 @@ def index():
   .lufs-badge { background: #082f49; color: #7dd3fc; border: 1px solid #0284c7; padding: 4px 8px; border-radius: 6px; font-size: 0.78rem; white-space: nowrap; }
   a.dl-link { color: var(--green); text-decoration: none; font-weight: 600; font-size: 0.9rem; white-space: nowrap; }
   audio { width: 100%; height: 34px; border-radius: 8px; }
+  .trim-panel { display: none; gap: 8px; flex-wrap: wrap; align-items: center; background: #0b1120; border: 1px solid #334155; border-radius: 10px; padding: 8px 10px; font-size: 0.8rem; }
   .search-box { width: 100%; box-sizing: border-box; margin-bottom: 10px; padding: 9px 12px; font-size: 0.9rem; }
   .batch-bar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; background: #0b1120; border: 1px solid #334155; border-radius: 10px; padding: 9px 12px; margin-bottom: 12px; font-size: 0.84rem; color: var(--muted); }
   .archive-box { margin-top: 10px; margin-bottom: 12px; background: #020617; border: 1px solid #334155; border-radius: 10px; padding: 12px; font-family: Consolas, monospace; font-size: 0.82rem; color: #cbd5e1; max-height: 160px; overflow-y: auto; white-space: pre-wrap; display: none; }
   .small-select { padding: 4px 8px; font-size: 0.78rem; border-radius: 7px; }
   .small-input { padding: 4px 8px; font-size: 0.78rem; border-radius: 7px; width: 120px; }
+  .time-input { padding: 4px 8px; font-size: 0.78rem; border-radius: 7px; width: 82px; font-family: Consolas, monospace; }
   .preset-select { padding: 7px 10px; font-size: 0.84rem; border-radius: 8px; min-width: 210px; }
   .preset-input { padding: 7px 10px; font-size: 0.84rem; border-radius: 8px; width: 180px; }
 </style>
@@ -884,6 +1002,31 @@ async function deleteSelectedPreset() {
   document.getElementById('presetName').value = '';
   renderPresetsDropdown('');
   showToast('Preset eliminado: ' + name);
+}
+
+function toggleTrimPanel(idx) {
+  const panel = document.getElementById('trim-panel-' + idx);
+  if (!panel) return;
+  panel.style.display = panel.style.display === 'flex' ? 'none' : 'flex';
+}
+
+async function runTrimFile(relPath, idx) {
+  const start_time = document.getElementById('trim-start-' + idx).value;
+  const end_time = document.getElementById('trim-end-' + idx).value;
+  const output_format = document.getElementById('trim-fmt-' + idx).value;
+  const dest_root = document.getElementById('trim-dest-' + idx).value;
+  const study_tag = dest_root === 'study' ? document.getElementById('trim-sub-' + idx).value : '';
+
+  showToast('Generando recorte/extracción...');
+  const res = await fetch('/api/trim-file', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({rel_path: relPath, start_time, end_time, output_format, dest_root, study_tag})
+  });
+  const data = await res.json();
+  if (data.error) return alert(data.error);
+  showToast(data.message || 'Recorte generado.');
+  loadLibrary();
 }
 
 function clearConsole() {
@@ -1123,6 +1266,7 @@ function renderLibrary() {
           </select>
           <input type="text" id="move-sub-${idx}" class="small-input" placeholder="Subcarpeta" style="display:${defaultRoot === 'study' ? 'inline-block' : 'none'};" />
           <button class="btn-move" onclick="moveFile('${escapeAttr(f.rel_path)}', ${idx}, '${escapeAttr(f.name)}')">Mover</button>
+          <button class="btn-move" onclick="toggleTrimPanel(${idx})">✂️ Recortar</button>
           ${f.is_audio ? `
             <button class="btn-move" onclick="measureAudioLufs('${escapeAttr(f.rel_path)}')">Medir LUFS</button>
             <select id="norm-sel-${idx}" class="small-select" title="Perfil para re-normalizar">
@@ -1134,6 +1278,27 @@ function renderLibrary() {
           <a class="dl-link" href="${escapeAttr(f.url)}" download>Guardar</a>
           <button class="btn-del" onclick="deleteFile('${escapeAttr(f.rel_path)}', '${escapeAttr(f.name)}')">Eliminar</button>
         </div>
+      </div>
+      <div id="trim-panel-${idx}" class="trim-panel">
+        <span>Inicio:</span>
+        <input type="text" id="trim-start-${idx}" class="time-input" value="00:00" placeholder="MM:SS" />
+        <span>Fin:</span>
+        <input type="text" id="trim-end-${idx}" class="time-input" value="" placeholder="fin" />
+        <span>Salida:</span>
+        <select id="trim-fmt-${idx}" class="small-select">
+          <option value="auto">Auto</option>
+          <option value="mp3">MP3 320k</option>
+          <option value="wav">WAV</option>
+          ${f.is_video ? '<option value="mp4">MP4</option>' : ''}
+        </select>
+        <span>Destino:</span>
+        <select id="trim-dest-${idx}" class="small-select">
+          <option value="same">Misma carpeta</option>
+          <option value="study">Estudio</option>
+          <option value="general">General</option>
+        </select>
+        <input type="text" id="trim-sub-${idx}" class="small-input" placeholder="Subcarpeta" />
+        <button class="btn-primary" style="padding:5px 11px; font-size:0.78rem;" onclick="runTrimFile('${escapeAttr(f.rel_path)}', ${idx})">Generar recorte</button>
       </div>
       ${f.is_audio ? `<audio controls preload="none" src="${escapeAttr(f.url)}"></audio>` : ''}
     </div>
