@@ -23,6 +23,8 @@ LOUDNESS_PROFILES = {
     "club": ("Club -9.5 LUFS", "loudnorm=I=-9.5:TP=-1.0:LRA=9"),
 }
 
+AUDIO_EXTS = {".mp3", ".wav", ".flac", ".m4a"}
+ALL_MEDIA_EXTS = AUDIO_EXTS | {".mp4", ".webm"}
 TEMP_PREFIXES = (".norm_",)
 TEMP_SUFFIXES = (".part", ".ytdl", ".temp", ".tmp")
 
@@ -42,6 +44,15 @@ class DeleteFileRequest(BaseModel):
 
 class NormalizeFileRequest(BaseModel):
     rel_path: str
+    profile: str = "study"     # study (-16 LUFS) o club (-9.5 LUFS)
+
+class MoveFileRequest(BaseModel):
+    rel_path: str
+    dest_root: str = "study"   # general o study
+    study_tag: str = ""        # subcarpeta opcional dentro de Estudio
+
+class BatchNormalizeRequest(BaseModel):
+    rel_paths: list[str]
     profile: str = "study"     # study (-16 LUFS) o club (-9.5 LUFS)
 
 def get_full_env():
@@ -67,11 +78,49 @@ def resolve_safe_download_path(rel_path: str) -> Path | None:
         return None
     return candidate
 
+def resolve_target_dir(dest_root: str, study_tag: str) -> Path:
+    safe_tag = sanitize_subtag(study_tag)
+    if dest_root == "study":
+        target_dir = (STUDY_DIR / safe_tag).resolve() if safe_tag else STUDY_DIR
+        if target_dir != STUDY_DIR and STUDY_DIR not in target_dir.parents:
+            return STUDY_DIR
+        return target_dir
+    return DOWNLOAD_DIR
+
 def is_temp_file(path: Path) -> bool:
     name = path.name.lower()
     return name.startswith(TEMP_PREFIXES) or name.endswith(TEMP_SUFFIXES)
 
-def normalize_audio_file(audio_path: Path, profile_key: str, env: dict, logs: list[str]) -> bool:
+def append_log(job_id: str | None, logs: list[str], msg: str):
+    logs.append(msg)
+    if job_id and job_id in jobs:
+        jlogs = jobs[job_id]["logs"]
+        jlogs.append(msg)
+        if len(jlogs) > 160:
+            jlogs.pop(0)
+
+def kill_process_tree(proc: subprocess.Popen | None):
+    if not proc or proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        else:
+            proc.terminate()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+def is_job_cancelled(job_id: str | None) -> bool:
+    return bool(job_id and job_id in jobs and jobs[job_id].get("cancel_requested"))
+
+def normalize_audio_file(audio_path: Path, profile_key: str, env: dict, logs: list[str], job_id: str | None = None) -> bool:
     prof = LOUDNESS_PROFILES.get(profile_key)
     if not prof or not audio_path.exists():
         return True
@@ -82,8 +131,8 @@ def normalize_audio_file(audio_path: Path, profile_key: str, env: dict, logs: li
         cmd += ["-codec:a", "libmp3lame", "-b:a", "320k"]
     cmd.append(str(temp_path))
 
-    logs.append(f"🎚️ Aplicando {label} a: {audio_path.name}")
-    res = subprocess.run(
+    append_log(job_id, logs, f"🎚️ Aplicando {label} a: {audio_path.name}")
+    proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -92,43 +141,55 @@ def normalize_audio_file(audio_path: Path, profile_key: str, env: dict, logs: li
         errors="replace",
         env=env,
     )
-    if res.returncode == 0 and temp_path.exists() and temp_path.stat().st_size > 0:
+    if job_id and job_id in jobs:
+        jobs[job_id]["proc"] = proc
+    if proc.stdout:
+        for _ in proc.stdout:
+            if is_job_cancelled(job_id):
+                kill_process_tree(proc)
+                break
+    proc.wait()
+    if job_id and job_id in jobs:
+        jobs[job_id]["proc"] = None
+
+    if is_job_cancelled(job_id):
+        if temp_path.exists():
+            temp_path.unlink(missing_ok=True)
+        append_log(job_id, logs, f"⏹️ Normalización detenida en: {audio_path.name}")
+        return False
+
+    if proc.returncode == 0 and temp_path.exists() and temp_path.stat().st_size > 0:
         shutil.move(str(temp_path), str(audio_path))
-        logs.append(f"✅ Normalizado ({label}): {audio_path.name}")
+        append_log(job_id, logs, f"✅ Normalizado ({label}): {audio_path.name}")
         return True
 
     if temp_path.exists():
         temp_path.unlink(missing_ok=True)
-    logs.append(f"⚠️ No se pudo normalizar {audio_path.name}; se conserva el original.")
+    append_log(job_id, logs, f"⚠️ No se pudo normalizar {audio_path.name}; se conserva el original.")
     return False
 
 def run_download_job(job_id: str, url_list: list[str], mode: str, loudness: str, study_tag: str):
     env = get_full_env()
     total = len(url_list)
-    audio_exts = {".mp3", ".wav", ".flac", ".m4a"}
-    safe_tag = sanitize_subtag(study_tag)
 
     for idx, raw_url in enumerate(url_list, start=1):
+        if is_job_cancelled(job_id):
+            break
         url = raw_url.strip()
         if not url:
             continue
         jobs[job_id]["status"] = "running"
         jobs[job_id]["current"] = f"[{idx}/{total}] Procesando: {url}"
-        jobs[job_id]["logs"].append(f"▶ Iniciando ({idx}/{total}): {url}")
+        append_log(job_id, [], f"▶ Iniciando ({idx}/{total}): {url}")
 
         try:
-            if mode == "study":
-                target_dir = (STUDY_DIR / safe_tag).resolve() if safe_tag else STUDY_DIR
-                if target_dir != STUDY_DIR and STUDY_DIR not in target_dir.parents:
-                    target_dir = STUDY_DIR
-            else:
-                target_dir = DOWNLOAD_DIR
+            target_dir = resolve_target_dir("study" if mode == "study" else "general", study_tag)
             target_dir.mkdir(parents=True, exist_ok=True)
 
             before_files = {
                 p.resolve(): p.stat().st_mtime
                 for p in target_dir.iterdir()
-                if p.is_file() and p.suffix.lower() in audio_exts
+                if p.is_file() and p.suffix.lower() in AUDIO_EXTS
             }
 
             if "open.spotify.com" in url:
@@ -177,34 +238,73 @@ def run_download_job(job_id: str, url_list: list[str], mode: str, loudness: str,
                 errors="replace",
                 env=env
             )
-            for line in process.stdout:
-                clean_line = line.strip()
-                if clean_line:
-                    jobs[job_id]["logs"].append(clean_line)
-                    if len(jobs[job_id]["logs"]) > 120:
-                        jobs[job_id]["logs"].pop(0)
+            jobs[job_id]["proc"] = process
+            if process.stdout:
+                for line in process.stdout:
+                    if is_job_cancelled(job_id):
+                        kill_process_tree(process)
+                        break
+                    clean_line = line.strip()
+                    if clean_line:
+                        append_log(job_id, [], clean_line)
             process.wait()
+            jobs[job_id]["proc"] = None
+
+            if is_job_cancelled(job_id):
+                append_log(job_id, [], f"⏹️ Descarga detenida en: {url}")
+                break
 
             if process.returncode == 0:
                 rel_dest = target_dir.relative_to(DOWNLOAD_DIR).as_posix()
                 dest_label = f"downloads/{rel_dest}" if rel_dest != "." else "downloads"
-                jobs[job_id]["logs"].append(f"✅ Completado en {dest_label}: {url}")
+                append_log(job_id, [], f"✅ Completado en {dest_label}: {url}")
                 if mode != "mp4" and loudness != "none":
                     new_audios = [
                         p for p in target_dir.iterdir()
                         if p.is_file()
-                        and p.suffix.lower() in audio_exts
+                        and p.suffix.lower() in AUDIO_EXTS
                         and (p.resolve() not in before_files or p.stat().st_mtime > before_files[p.resolve()])
                     ]
                     for audio_p in new_audios:
-                        normalize_audio_file(audio_p, loudness, env, jobs[job_id]["logs"])
+                        if is_job_cancelled(job_id):
+                            break
+                        normalize_audio_file(audio_p, loudness, env, [], job_id=job_id)
             else:
-                jobs[job_id]["logs"].append(f"⚠️ Finalizado con aviso (código {process.returncode}): {url}")
+                append_log(job_id, [], f"⚠️ Finalizado con aviso (código {process.returncode}): {url}")
         except Exception as e:
-            jobs[job_id]["logs"].append(f"❌ Error con {url}: {e}")
+            append_log(job_id, [], f"❌ Error con {url}: {e}")
 
-    jobs[job_id]["status"] = "completed"
-    jobs[job_id]["current"] = "Todas las descargas han finalizado."
+    jobs[job_id]["proc"] = None
+    if is_job_cancelled(job_id):
+        jobs[job_id]["status"] = "cancelled"
+        jobs[job_id]["current"] = "Trabajo detenido por el usuario."
+    else:
+        jobs[job_id]["status"] = "completed"
+        jobs[job_id]["current"] = "Todas las descargas han finalizado."
+
+def run_batch_normalize_job(job_id: str, rel_paths: list[str], profile: str):
+    env = get_full_env()
+    total = len(rel_paths)
+    ok_count = 0
+
+    for idx, rel in enumerate(rel_paths, start=1):
+        if is_job_cancelled(job_id):
+            break
+        target = resolve_safe_download_path(rel)
+        if not target or not target.exists() or not target.is_file() or target.suffix.lower() not in AUDIO_EXTS:
+            continue
+        jobs[job_id]["status"] = "running"
+        jobs[job_id]["current"] = f"[{idx}/{total}] Normalizando: {target.name}"
+        if normalize_audio_file(target, profile, env, [], job_id=job_id):
+            ok_count += 1
+
+    jobs[job_id]["proc"] = None
+    if is_job_cancelled(job_id):
+        jobs[job_id]["status"] = "cancelled"
+        jobs[job_id]["current"] = f"Normalización por lote detenida ({ok_count}/{total} completados)."
+    else:
+        jobs[job_id]["status"] = "completed"
+        jobs[job_id]["current"] = f"Normalización por lote finalizada ({ok_count}/{total} audios)."
 
 @app.post("/api/download")
 def start_download(req: DownloadRequest, background_tasks: BackgroundTasks):
@@ -217,26 +317,63 @@ def start_download(req: DownloadRequest, background_tasks: BackgroundTasks):
     jobs[job_id] = {
         "status": "queued",
         "current": "Preparando cola...",
-        "logs": []
+        "logs": [],
+        "cancel_requested": False,
+        "proc": None,
     }
     background_tasks.add_task(run_download_job, job_id, lines, req.mode, loudness, study_tag)
     return {"job_id": job_id}
+
+@app.post("/api/normalize-batch")
+def start_batch_normalize(req: BatchNormalizeRequest, background_tasks: BackgroundTasks):
+    if req.profile not in ("study", "club"):
+        return JSONResponse({"error": "Perfil de normalización no válido."}, status_code=400)
+    unique_paths = []
+    seen = set()
+    for p in req.rel_paths:
+        if p and p not in seen:
+            seen.add(p)
+            unique_paths.append(p)
+    if not unique_paths:
+        return JSONResponse({"error": "No hay audios seleccionados para normalizar."}, status_code=400)
+    job_id = str(uuid.uuid4())[:8]
+    jobs[job_id] = {
+        "status": "queued",
+        "current": "Preparando normalización por lote...",
+        "logs": [],
+        "cancel_requested": False,
+        "proc": None,
+    }
+    background_tasks.add_task(run_batch_normalize_job, job_id, unique_paths, req.profile)
+    return {"job_id": job_id, "count": len(unique_paths)}
+
+@app.post("/api/cancel/{job_id}")
+def cancel_job(job_id: str):
+    if job_id not in jobs:
+        return JSONResponse({"error": "Tarea no encontrada"}, status_code=404)
+    jobs[job_id]["cancel_requested"] = True
+    jobs[job_id]["current"] = "Deteniendo proceso..."
+    kill_process_tree(jobs[job_id].get("proc"))
+    return {"ok": True, "job_id": job_id}
 
 @app.get("/api/status/{job_id}")
 def get_status(job_id: str):
     if job_id not in jobs:
         return JSONResponse({"error": "Tarea no encontrada"}, status_code=404)
-    return jobs[job_id]
+    j = jobs[job_id]
+    return {
+        "status": j["status"],
+        "current": j["current"],
+        "logs": j["logs"],
+    }
 
 @app.get("/api/library")
 def list_library():
     files = []
-    audio_exts = {".mp3", ".wav", ".flac", ".m4a"}
-    all_exts = audio_exts | {".mp4", ".webm"}
     for f in DOWNLOAD_DIR.rglob("*"):
         if not f.is_file() or is_temp_file(f):
             continue
-        if f.suffix.lower() in all_exts:
+        if f.suffix.lower() in ALL_MEDIA_EXTS:
             rel = f.relative_to(DOWNLOAD_DIR).as_posix()
             if f.parent == STUDY_DIR:
                 folder_tag = "Estudio"
@@ -252,12 +389,34 @@ def list_library():
                 "folder": folder_tag,
                 "is_study": folder_tag.startswith("Estudio"),
                 "size_mb": size_mb,
-                "is_audio": f.suffix.lower() in audio_exts,
+                "is_audio": f.suffix.lower() in AUDIO_EXTS,
                 "url": f"/files/{rel}",
                 "mtime": f.stat().st_mtime,
             })
     files.sort(key=lambda x: (-x["mtime"], x["name"]))
-    return {"files": files[:120]}
+    return {"files": files[:150]}
+
+@app.post("/api/move-file")
+def move_file(req: MoveFileRequest):
+    if req.dest_root not in ("general", "study"):
+        return JSONResponse({"error": "Destino no válido."}, status_code=400)
+    src = resolve_safe_download_path(req.rel_path)
+    if not src or not src.exists() or not src.is_file():
+        return JSONResponse({"error": "Archivo no encontrado o ruta no válida."}, status_code=404)
+    dest_dir = resolve_target_dir(req.dest_root, req.study_tag)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dst = (dest_dir / src.name).resolve()
+    if dst == src:
+        return {"ok": True, "rel_path": req.rel_path, "message": "El archivo ya está en esa carpeta."}
+    if dst.exists():
+        stem, ext = src.stem, src.suffix
+        dst = dest_dir / f"{stem}_{uuid.uuid4().hex[:5]}{ext}"
+    try:
+        shutil.move(str(src), str(dst))
+        new_rel = dst.relative_to(DOWNLOAD_DIR).as_posix()
+        return {"ok": True, "rel_path": new_rel, "message": f"Movido a downloads/{new_rel}"}
+    except Exception as e:
+        return JSONResponse({"error": f"No se pudo mover: {e}"}, status_code=500)
 
 @app.post("/api/normalize-file")
 def normalize_existing_file(req: NormalizeFileRequest):
@@ -266,8 +425,7 @@ def normalize_existing_file(req: NormalizeFileRequest):
     target = resolve_safe_download_path(req.rel_path)
     if not target or not target.exists() or not target.is_file():
         return JSONResponse({"error": "Archivo no encontrado o ruta no válida."}, status_code=404)
-    audio_exts = {".mp3", ".wav", ".flac", ".m4a"}
-    if target.suffix.lower() not in audio_exts:
+    if target.suffix.lower() not in AUDIO_EXTS:
         return JSONResponse({"error": "Solo se pueden normalizar archivos de audio."}, status_code=400)
     logs: list[str] = []
     ok = normalize_audio_file(target, req.profile, get_full_env(), logs)
@@ -330,7 +488,7 @@ def index():
 <style>
   :root { --bg: #0f172a; --card: #1e293b; --accent: #38bdf8; --green: #22c55e; --red: #f87171; --text: #f8fafc; --muted: #94a3b8; }
   body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 24px; }
-  .container { max-width: 980px; margin: 0 auto; }
+  .container { max-width: 1020px; margin: 0 auto; }
   h1 { margin: 0 0 6px; font-size: 1.75rem; display: flex; align-items: center; gap: 10px; }
   .sub { color: var(--muted); margin-bottom: 20px; font-size: 0.95rem; }
   .card { background: var(--card); border-radius: 14px; padding: 20px; margin-bottom: 20px; box-shadow: 0 10px 25px rgba(0,0,0,0.3); }
@@ -342,15 +500,21 @@ def index():
   .btn-primary { background: var(--accent); color: #0f172a; }
   .btn-primary:hover { filter: brightness(1.1); }
   .btn-sec { background: #334155; color: var(--text); }
+  .btn-stop { background: #451a1a; color: #fca5a5; border: 1px solid #991b1b; }
+  .btn-stop:hover:not(:disabled) { background: rgba(248, 113, 113, 0.22); }
+  .btn-stop:disabled { opacity: 0.45; cursor: not-allowed; }
   .btn-warn { background: #3b2618; color: #fbbf24; border: 1px solid #78350f; }
   .btn-norm { background: #0c2d48; color: #7dd3fc; border: 1px solid #0369a1; padding: 5px 10px; font-size: 0.8rem; }
   .btn-norm:hover { background: rgba(56, 189, 248, 0.2); }
+  .btn-move { background: #1e293b; color: #e2e8f0; border: 1px solid #475569; padding: 5px 10px; font-size: 0.8rem; }
+  .btn-move:hover { border-color: var(--accent); color: var(--accent); }
   .btn-del { background: transparent; color: var(--red); border: 1px solid #475569; padding: 5px 10px; font-size: 0.8rem; }
   .btn-del:hover { background: rgba(248, 113, 113, 0.14); border-color: var(--red); }
   .btn-filter { background: #0b1120; color: var(--muted); border: 1px solid #334155; padding: 6px 12px; font-size: 0.82rem; }
   .btn-filter.active { background: var(--accent); color: #0f172a; border-color: var(--accent); }
   .console { background: #020617; color: #cbd5e1; font-family: Consolas, monospace; font-size: 0.85rem; padding: 14px; border-radius: 10px; height: 210px; overflow-y: auto; white-space: pre-wrap; border: 1px solid #1e293b; }
-  .status-bar { font-weight: 600; color: var(--accent); margin-bottom: 8px; }
+  .status-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
+  .status-bar { font-weight: 600; color: var(--accent); }
   .file-row { display: flex; flex-direction: column; padding: 12px 0; border-bottom: 1px solid #334155; gap: 8px; }
   .file-row:last-child { border-bottom: none; }
   .file-top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
@@ -358,9 +522,11 @@ def index():
   .badge { background: #0b1120; color: var(--muted); padding: 4px 8px; border-radius: 6px; font-size: 0.8rem; white-space: nowrap; }
   a.dl-link { color: var(--green); text-decoration: none; font-weight: 600; font-size: 0.9rem; white-space: nowrap; }
   audio { width: 100%; height: 34px; border-radius: 8px; }
-  .search-box { width: 100%; box-sizing: border-box; margin-bottom: 12px; padding: 9px 12px; font-size: 0.9rem; }
-  .archive-box { margin-top: 12px; background: #020617; border: 1px solid #334155; border-radius: 10px; padding: 12px; font-family: Consolas, monospace; font-size: 0.82rem; color: #cbd5e1; max-height: 160px; overflow-y: auto; white-space: pre-wrap; display: none; }
-  .norm-select { padding: 4px 8px; font-size: 0.78rem; border-radius: 7px; }
+  .search-box { width: 100%; box-sizing: border-box; margin-bottom: 10px; padding: 9px 12px; font-size: 0.9rem; }
+  .batch-bar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; background: #0b1120; border: 1px solid #334155; border-radius: 10px; padding: 9px 12px; margin-bottom: 12px; font-size: 0.84rem; color: var(--muted); }
+  .archive-box { margin-top: 10px; margin-bottom: 12px; background: #020617; border: 1px solid #334155; border-radius: 10px; padding: 12px; font-family: Consolas, monospace; font-size: 0.82rem; color: #cbd5e1; max-height: 160px; overflow-y: auto; white-space: pre-wrap; display: none; }
+  .small-select { padding: 4px 8px; font-size: 0.78rem; border-radius: 7px; }
+  .small-input { padding: 4px 8px; font-size: 0.78rem; border-radius: 7px; width: 120px; }
 </style>
 </head>
 <body>
@@ -389,7 +555,10 @@ def index():
   </div>
 
   <div class="card">
-    <div class="status-bar" id="status">Listo para descargar.</div>
+    <div class="status-row">
+      <div class="status-bar" id="status">Listo para descargar.</div>
+      <button id="btnStop" class="btn-stop" style="padding:6px 12px; font-size:0.82rem;" onclick="stopActiveJob()" disabled>⏹️ Detener</button>
+    </div>
     <div class="console" id="console">Esperando enlaces...</div>
   </div>
 
@@ -407,6 +576,16 @@ def index():
       </div>
     </div>
     <input type="text" id="searchInput" class="search-box" placeholder="🔍 Buscar por nombre de archivo, podcast, artista o tema..." oninput="renderLibrary()" />
+    <div class="batch-bar">
+      <span id="batchSummary">0 audios en la vista actual.</span>
+      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+        <select id="batchProfile" class="small-select" title="Perfil para normalizar el lote visible">
+          <option value="study">-16 LUFS (Estudio)</option>
+          <option value="club">-9.5 LUFS (Club)</option>
+        </select>
+        <button class="btn-norm" onclick="normalizeVisibleBatch()">🎚️ Normalizar visibles</button>
+      </div>
+    </div>
     <div id="archiveBox" class="archive-box"></div>
     <div id="library">Cargando...</div>
   </div>
@@ -414,12 +593,24 @@ def index():
 
 <script>
 let pollTimer = null;
+let activeJobId = null;
 let allFiles = [];
+let visibleFiles = [];
 let currentFilter = 'all';
+
+function setStopEnabled(enabled) {
+  document.getElementById('btnStop').disabled = !enabled;
+}
 
 function toggleStudyTag() {
   const mode = document.getElementById('mode').value;
   document.getElementById('studyTag').style.display = mode === 'study' ? 'inline-block' : 'none';
+}
+
+function toggleMoveSubtag(idx) {
+  const root = document.getElementById('move-root-' + idx).value;
+  const subInput = document.getElementById('move-sub-' + idx);
+  subInput.style.display = root === 'study' ? 'inline-block' : 'none';
 }
 
 function setFilter(folder) {
@@ -429,6 +620,13 @@ function setFilter(folder) {
   }
   document.getElementById('f-' + folder).classList.add('active');
   renderLibrary();
+}
+
+function attachJob(jobId) {
+  activeJobId = jobId;
+  setStopEnabled(true);
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(() => checkStatus(jobId), 1000);
 }
 
 async function startDownload() {
@@ -447,8 +645,13 @@ async function startDownload() {
   if (data.error) return alert(data.error);
 
   document.getElementById('urls').value = '';
-  if (pollTimer) clearInterval(pollTimer);
-  pollTimer = setInterval(() => checkStatus(data.job_id), 1200);
+  attachJob(data.job_id);
+}
+
+async function stopActiveJob() {
+  if (!activeJobId) return;
+  setStopEnabled(false);
+  await fetch('/api/cancel/' + activeJobId, {method: 'POST'});
 }
 
 async function checkStatus(jobId) {
@@ -459,11 +662,44 @@ async function checkStatus(jobId) {
   box.textContent = (data.logs || []).join('\\n');
   box.scrollTop = box.scrollHeight;
 
-  if (data.status === 'completed') {
+  if (data.status === 'completed' || data.status === 'cancelled') {
     clearInterval(pollTimer);
+    pollTimer = null;
+    activeJobId = null;
+    setStopEnabled(false);
     loadLibrary();
     loadArchiveInfo(false);
   }
+}
+
+async function normalizeVisibleBatch() {
+  const audios = visibleFiles.filter(f => f.is_audio).map(f => f.rel_path);
+  if (!audios.length) return alert('No hay archivos de audio en el filtro actual.');
+  const profile = document.getElementById('batchProfile').value;
+  const label = profile === 'club' ? '-9.5 LUFS' : '-16 LUFS';
+  if (!confirm('¿Normalizar ' + audios.length + ' audio(s) visibles a ' + label + '?')) return;
+
+  const res = await fetch('/api/normalize-batch', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({rel_paths: audios, profile})
+  });
+  const data = await res.json();
+  if (data.error) return alert(data.error);
+  attachJob(data.job_id);
+}
+
+async function moveFile(relPath, idx, name) {
+  const dest_root = document.getElementById('move-root-' + idx).value;
+  const study_tag = dest_root === 'study' ? document.getElementById('move-sub-' + idx).value : '';
+  const res = await fetch('/api/move-file', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({rel_path: relPath, dest_root, study_tag})
+  });
+  const data = await res.json();
+  if (data.error) return alert(data.error);
+  loadLibrary();
 }
 
 async function normalizeFile(relPath, idx, name) {
@@ -541,7 +777,7 @@ function renderLibrary() {
   const lib = document.getElementById('library');
   const q = (document.getElementById('searchInput').value || '').trim().toLowerCase();
 
-  const visible = allFiles.filter(f => {
+  visibleFiles = allFiles.filter(f => {
     const matchFolder =
       currentFilter === 'all' ||
       (currentFilter === 'Estudio' && f.is_study) ||
@@ -550,18 +786,30 @@ function renderLibrary() {
     return matchFolder && matchText;
   });
 
-  if (!visible.length) {
+  const audioCount = visibleFiles.filter(f => f.is_audio).length;
+  document.getElementById('batchSummary').textContent =
+    visibleFiles.length + ' archivo(s) visibles · ' + audioCount + ' audio(s) listos para lote.';
+
+  if (!visibleFiles.length) {
     lib.innerHTML = '<div style="color:#94a3b8;">No hay archivos que coincidan con el filtro.</div>';
     return;
   }
-  lib.innerHTML = visible.map((f, idx) => `
+  lib.innerHTML = visibleFiles.map((f, idx) => {
+    const defaultRoot = f.is_study ? 'general' : 'study';
+    return `
     <div class="file-row">
       <div class="file-top">
         <div class="file-name"><strong>[${escapeAttr(f.folder)}]</strong> ${escapeAttr(f.name)}</div>
-        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+        <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
           <span class="badge">${f.size_mb} MB</span>
+          <select id="move-root-${idx}" class="small-select" onchange="toggleMoveSubtag(${idx})" title="Carpeta destino">
+            <option value="study" ${defaultRoot === 'study' ? 'selected' : ''}>Estudio</option>
+            <option value="general" ${defaultRoot === 'general' ? 'selected' : ''}>General</option>
+          </select>
+          <input type="text" id="move-sub-${idx}" class="small-input" placeholder="Subcarpeta" style="display:${defaultRoot === 'study' ? 'inline-block' : 'none'};" />
+          <button class="btn-move" onclick="moveFile('${escapeAttr(f.rel_path)}', ${idx}, '${escapeAttr(f.name)}')">Mover</button>
           ${f.is_audio ? `
-            <select id="norm-sel-${idx}" class="norm-select" title="Perfil para re-normalizar">
+            <select id="norm-sel-${idx}" class="small-select" title="Perfil para re-normalizar">
               <option value="study">-16 LUFS</option>
               <option value="club">-9.5 LUFS</option>
             </select>
@@ -573,7 +821,7 @@ function renderLibrary() {
       </div>
       ${f.is_audio ? `<audio controls preload="none" src="${escapeAttr(f.url)}"></audio>` : ''}
     </div>
-  `).join('');
+  `}).join('');
 }
 
 async function loadLibrary() {
