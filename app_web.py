@@ -1,4 +1,5 @@
 ﻿import os
+import shutil
 import subprocess
 import uuid
 from pathlib import Path
@@ -15,6 +16,12 @@ DOWNLOAD_DIR.mkdir(exist_ok=True)
 STUDY_DIR.mkdir(exist_ok=True)
 ARCHIVE_FILE = BASE_DIR / "historial_descargas.txt"
 
+LOUDNESS_PROFILES = {
+    "none": None,
+    "study": ("Estudio -16 LUFS", "loudnorm=I=-16:TP=-1.5:LRA=11"),
+    "club": ("Club -9.5 LUFS", "loudnorm=I=-9.5:TP=-1.0:LRA=9"),
+}
+
 app = FastAPI(title="Manteka Universal Media Studio")
 app.mount("/files", StaticFiles(directory=str(DOWNLOAD_DIR)), name="files")
 
@@ -22,7 +29,8 @@ jobs = {}
 
 class DownloadRequest(BaseModel):
     urls: str
-    mode: str = "mp3"  # mp3, wav, mp4, study
+    mode: str = "mp3"        # mp3, wav, mp4, study
+    loudness: str = "none"   # none, study, club
 
 def get_full_env():
     env = os.environ.copy()
@@ -36,9 +44,42 @@ def get_full_env():
     env["PATH"] = ";".join(extra_paths) + ";" + env.get("PATH", "")
     return env
 
-def run_download_job(job_id: str, url_list: list[str], mode: str):
+def normalize_audio_file(audio_path: Path, profile_key: str, env: dict, logs: list[str]) -> bool:
+    prof = LOUDNESS_PROFILES.get(profile_key)
+    if not prof or not audio_path.exists():
+        return True
+    label, af_filter = prof
+    temp_path = audio_path.with_name(f".norm_{uuid.uuid4().hex[:6]}_{audio_path.name}")
+    cmd = ["ffmpeg", "-y", "-i", str(audio_path), "-af", af_filter]
+    if audio_path.suffix.lower() == ".mp3":
+        cmd += ["-codec:a", "libmp3lame", "-b:a", "320k"]
+    cmd.append(str(temp_path))
+
+    logs.append(f"🎚️ Aplicando {label} a: {audio_path.name}")
+    res = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
+    if res.returncode == 0 and temp_path.exists() and temp_path.stat().st_size > 0:
+        shutil.move(str(temp_path), str(audio_path))
+        logs.append(f"✅ Normalizado ({label}): {audio_path.name}")
+        return True
+
+    if temp_path.exists():
+        temp_path.unlink(missing_ok=True)
+    logs.append(f"⚠️ No se pudo normalizar {audio_path.name}; se conserva el original.")
+    return False
+
+def run_download_job(job_id: str, url_list: list[str], mode: str, loudness: str):
     env = get_full_env()
     total = len(url_list)
+    audio_exts = {".mp3", ".wav", ".flac", ".m4a"}
+
     for idx, raw_url in enumerate(url_list, start=1):
         url = raw_url.strip()
         if not url:
@@ -49,6 +90,11 @@ def run_download_job(job_id: str, url_list: list[str], mode: str):
 
         try:
             target_dir = STUDY_DIR if mode == "study" else DOWNLOAD_DIR
+            before_files = {
+                p.resolve(): p.stat().st_mtime
+                for p in target_dir.iterdir()
+                if p.is_file() and p.suffix.lower() in audio_exts
+            }
 
             if "open.spotify.com" in url:
                 fmt = "wav" if mode == "wav" else "mp3"
@@ -100,11 +146,21 @@ def run_download_job(job_id: str, url_list: list[str], mode: str):
                 clean_line = line.strip()
                 if clean_line:
                     jobs[job_id]["logs"].append(clean_line)
-                    if len(jobs[job_id]["logs"]) > 100:
+                    if len(jobs[job_id]["logs"]) > 120:
                         jobs[job_id]["logs"].pop(0)
             process.wait()
+
             if process.returncode == 0:
                 jobs[job_id]["logs"].append(f"✅ Completado en {target_dir.name}: {url}")
+                if mode != "mp4" and loudness != "none":
+                    new_audios = [
+                        p for p in target_dir.iterdir()
+                        if p.is_file()
+                        and p.suffix.lower() in audio_exts
+                        and (p.resolve() not in before_files or p.stat().st_mtime > before_files[p.resolve()])
+                    ]
+                    for audio_p in new_audios:
+                        normalize_audio_file(audio_p, loudness, env, jobs[job_id]["logs"])
             else:
                 jobs[job_id]["logs"].append(f"⚠️ Finalizado con aviso (código {process.returncode}): {url}")
         except Exception as e:
@@ -118,13 +174,14 @@ def start_download(req: DownloadRequest, background_tasks: BackgroundTasks):
     lines = [u.strip() for u in req.urls.splitlines() if u.strip() and not u.strip().startswith("#")]
     if not lines:
         return JSONResponse({"error": "No has introducido ninguna URL válida."}, status_code=400)
+    loudness = req.loudness if req.loudness in LOUDNESS_PROFILES else "none"
     job_id = str(uuid.uuid4())[:8]
     jobs[job_id] = {
         "status": "queued",
         "current": "Preparando cola...",
         "logs": []
     }
-    background_tasks.add_task(run_download_job, job_id, lines, req.mode)
+    background_tasks.add_task(run_download_job, job_id, lines, req.mode, loudness)
     return {"job_id": job_id}
 
 @app.get("/api/status/{job_id}")
@@ -176,7 +233,7 @@ def index():
   .card { background: var(--card); border-radius: 14px; padding: 20px; margin-bottom: 20px; box-shadow: 0 10px 25px rgba(0,0,0,0.3); }
   textarea { width: 100%; height: 125px; background: #0b1120; color: var(--text); border: 1px solid #334155; border-radius: 10px; padding: 12px; font-size: 0.95rem; box-sizing: border-box; resize: vertical; }
   .controls { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 14px; align-items: center; }
-  select, button { padding: 11px 18px; border-radius: 10px; border: none; font-size: 0.95rem; font-weight: 600; cursor: pointer; }
+  select, button { padding: 11px 16px; border-radius: 10px; border: none; font-size: 0.92rem; font-weight: 600; cursor: pointer; }
   select { background: #0b1120; color: var(--text); border: 1px solid #334155; }
   .btn-primary { background: var(--accent); color: #0f172a; }
   .btn-primary:hover { filter: brightness(1.1); }
@@ -207,6 +264,11 @@ def index():
         <option value="study">📚 Estudio / Podcast / Audio largo (Carpeta Estudio)</option>
         <option value="wav">🎛️ Audio WAV (Sin pérdida / DJ &amp; Studio)</option>
         <option value="mp4">🎬 Video MP4 (Máxima calidad)</option>
+      </select>
+      <select id="loudness" title="Perfil de normalización de volumen">
+        <option value="none">⚖️ Volumen: Original</option>
+        <option value="study">🎧 Estudio / Podcast (-16 LUFS)</option>
+        <option value="club">🔊 Club / DJ (-9.5 LUFS)</option>
       </select>
       <button class="btn-primary" onclick="startDownload()">Descargar Todo</button>
       <button class="btn-sec" onclick="openFolder()">📂 Abrir carpeta downloads</button>
@@ -249,12 +311,13 @@ function setFilter(folder) {
 async function startDownload() {
   const urls = document.getElementById('urls').value;
   const mode = document.getElementById('mode').value;
+  const loudness = document.getElementById('loudness').value;
   if (!urls.trim()) return alert('Pega al menos un enlace primero.');
 
   const res = await fetch('/api/download', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({urls, mode})
+    body: JSON.stringify({urls, mode, loudness})
   });
   const data = await res.json();
   if (data.error) return alert(data.error);
