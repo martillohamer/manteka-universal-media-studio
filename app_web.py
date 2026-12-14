@@ -65,6 +65,22 @@ ALL_MEDIA_EXTS = AUDIO_EXTS | VIDEO_EXTS
 TEMP_PREFIXES = (".norm_", ".trim_")
 TEMP_SUFFIXES = (".part", ".ytdl", ".temp", ".tmp")
 
+import shutil as _shutil, sys as _sys
+
+
+def _resolve_spotdl() -> str:
+    found = _shutil.which("spotdl")
+    if found:
+        return found
+    for candidate in (
+        Path(_sys.executable).resolve().parent / "spotdl",
+        Path("/home/danny/.venv/bin/spotdl"),
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    return "spotdl"
+
+
 app = FastAPI(title="Manteka Universal Media Studio")
 app.mount("/files", StaticFiles(directory=str(DOWNLOAD_DIR)), name="files")
 
@@ -679,7 +695,7 @@ def run_download_job(job_id: str, url_list: list[str], mode: str, loudness: str,
             if "open.spotify.com" in url:
                 fmt = "wav" if mode == "wav" else "mp3"
                 cmd = [
-                    "spotdl", "download", url,
+                    _resolve_spotdl(), "download", url,
                     "--format", fmt,
                     "--output", str(target_dir)
                 ]
@@ -1281,13 +1297,13 @@ def index():
       <input type="text" id="studyTag" placeholder="Subcarpeta Estudio (ej. Historia, Podcasts)" style="display:none; width: 250px;" />
       <select id="loudness" title="Perfil de normalización de volumen en 2 pasadas">
         <option value="none">Volumen: Original</option>
-        <option value="study">Estudio / Podcast (-16 LUFS &middot; 2-pass)</option>
-        <option value="club">Club / DJ (-9.5 LUFS &middot; 2-pass)</option>
+        <option value="study">Estudio / Podcast (-16 LUFS · 2-pass)</option>
+        <option value="club">Club / DJ (-9.5 LUFS · 2-pass)</option>
       </select>
       <button class="btn-primary" onclick="startDownload()">Descargar Todo</button>
       <button class="btn-sec" onclick="openFolder()">Abrir carpeta downloads</button>
     </div>
-    <div class="shortcuts-hint">Atajos: <strong>Ctrl + Enter</strong> descargar &middot; <strong>/</strong> buscar en biblioteca &middot; <strong>Esc</strong> cerrar paneles</div>
+    <div class="shortcuts-hint">Atajos: <strong>Ctrl + Enter</strong> descargar · <strong>/</strong> buscar en biblioteca · <strong>Esc</strong> cerrar paneles</div>
   </div>
 
   <div class="card">
@@ -1556,7 +1572,7 @@ function appendConsoleLine(msg) {
   if (box.textContent === 'Esperando enlaces...' || box.textContent === 'Consola limpia.') {
     box.textContent = msg;
   } else {
-    box.textContent += (box.textContent ? '\n' : '') + msg;
+    box.textContent += (box.textContent ? String.fromCharCode(10) : '') + msg;
   }
   box.scrollTop = box.scrollHeight;
 }
@@ -1592,7 +1608,7 @@ async function pollStatusOnce(jobId) {
   document.getElementById('status').textContent = data.current || '';
   if (Array.isArray(data.logs) && data.logs.length) {
     const box = document.getElementById('console');
-    box.textContent = data.logs.join('\n');
+    box.textContent = data.logs.join(String.fromCharCode(10));
     box.scrollTop = box.scrollHeight;
   }
   if (typeof data.last_log_id === 'number') {
@@ -1619,7 +1635,7 @@ async function attachJob(jobId, resetConsole = true) {
     document.getElementById('status').textContent = snap.current || '';
     if (Array.isArray(snap.logs) && snap.logs.length) {
       const box = document.getElementById('console');
-      box.textContent = snap.logs.join('\n');
+      box.textContent = snap.logs.join(String.fromCharCode(10));
       box.scrollTop = box.scrollHeight;
     }
     if (typeof snap.last_log_id === 'number') {
@@ -1672,7 +1688,7 @@ async function loadJobsHistory(selectedId = '') {
   const sel = document.getElementById('jobHistorySelect');
   const currentVal = selectedId || sel.value;
   sel.innerHTML = '<option value="">&mdash; Tareas en studio.db &mdash;</option>' + list.map(j => {
-    const label = `${j.job_id} &middot; ${j.kind} &middot; ${j.status}`;
+    const label = `${j.job_id} · ${j.kind} · ${j.status}`;
     const isSel = currentVal && j.job_id === currentVal;
     return `<option value="${escapeAttr(j.job_id)}" ${isSel ? 'selected' : ''}>${escapeAttr(label)}</option>`;
   }).join('');
@@ -1691,7 +1707,7 @@ async function inspectJobFromHistory() {
   const snap = await res.json();
   document.getElementById('status').textContent = `[${jobId}] ${snap.status}: ${snap.current || ''}`;
   const box = document.getElementById('console');
-  box.textContent = (snap.logs || []).join('\n') || '(Sin líneas de consola registradas)';
+  box.textContent = (snap.logs || []).join(String.fromCharCode(10)) || '(Sin líneas de consola registradas)';
   box.scrollTop = box.scrollHeight;
 }
 
@@ -1725,7 +1741,7 @@ async function measureAudioLufs(relPath) {
   const res = await fetch('/api/analyze-lufs?rel_path=' + encodeURIComponent(relPath));
   const data = await res.json();
   if (data.error) return alert(data.error);
-  lufsCache[relPath] = `${data.integrated_lufs} LUFS &middot; pico ${data.true_peak_dbtp} dBTP`;
+  lufsCache[relPath] = `${data.integrated_lufs} LUFS · pico ${data.true_peak_dbtp} dBTP`;
   showToast(`Medido: ${lufsCache[relPath]}`);
   renderLibrary();
 }
@@ -1815,7 +1831,7 @@ async function loadArchiveInfo(toggleBox = false) {
   const box = document.getElementById('archiveBox');
   const entries = data.entries || [];
   box.textContent = entries.length
-    ? 'Últimas entradas en historial_descargas.txt:\n' + entries.join('\n')
+    ? 'Últimas entradas en historial_descargas.txt:' + String.fromCharCode(10) + '' + entries.join(String.fromCharCode(10))
     : 'historial_descargas.txt está vacío.';
   if (toggleBox) {
     box.style.display = box.style.display === 'block' ? 'none' : 'block';
@@ -1858,7 +1874,7 @@ function renderLibrary() {
 
   const audioCount = visibleFiles.filter(f => f.is_audio).length;
   document.getElementById('batchSummary').textContent =
-    visibleFiles.length + ' archivo(s) visibles &middot; ' + audioCount + ' audio(s) listos para lote.';
+    visibleFiles.length + ' archivo(s) visibles · ' + audioCount + ' audio(s) listos para lote.';
 
   if (!visibleFiles.length) {
     lib.innerHTML = '<div style="color:#94a3b8;">No hay archivos que coincidan con el filtro.</div>';
