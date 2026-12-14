@@ -1,3 +1,5 @@
+from podcast_downloader import download_podcast_or_audiobook, is_podcast_url
+from doc_downloader import download_document, is_document_url
 import hashlib
 import json
 import os
@@ -58,7 +60,7 @@ DEFAULT_PRESETS = [
     },
 ]
 
-VALID_MODES = {"mp3", "study", "wav", "mp4"}
+VALID_MODES = {"mp3", "study", "wav", "mp4", "doc", "podcast"}
 AUDIO_EXTS = {".mp3", ".wav", ".flac", ".m4a"}
 VIDEO_EXTS = {".mp4", ".webm"}
 ALL_MEDIA_EXTS = AUDIO_EXTS | VIDEO_EXTS
@@ -81,8 +83,24 @@ def _resolve_spotdl() -> str:
     return "spotdl"
 
 
+
+def _resolve_ytdlp() -> str:
+    found = _shutil.which("yt-dlp")
+    if found:
+        return found
+    for candidate in (
+        Path(_sys.executable).resolve().parent / "yt-dlp",
+        Path("/home/danny/.venv/bin/yt-dlp"),
+        Path("/usr/local/bin/yt-dlp"),
+        Path("/usr/bin/yt-dlp"),
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    return "yt-dlp"
+
 app = FastAPI(title="Manteka Universal Media Studio")
 app.mount("/files", StaticFiles(directory=str(DOWNLOAD_DIR)), name="files")
+app.mount("/static", StaticFiles(directory=str(Path(__file__).resolve().parent / "static")), name="static")
 
 db_lock = threading.Lock()
 runtime_jobs: dict[str, dict] = {}
@@ -292,7 +310,10 @@ def get_full_env():
         r"C:\ProgramData\chocolatey\lib\yt-dlp\tools\x64",
         r"C:\Python314\Scripts",
     ]
-    env["PATH"] = ";".join(extra_paths) + ";" + env.get("PATH", "")
+    linux_paths = ["/home/danny/.venv/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+    existing_path = env.get("PATH", "")
+    merged_linux = ":".join([x for x in linux_paths if x not in existing_path.split(":")] + ([existing_path] if existing_path else []))
+    env["PATH"] = merged_linux + ";" + ";".join(extra_paths)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     return env
@@ -683,7 +704,7 @@ def run_download_job(job_id: str, url_list: list[str], mode: str, loudness: str,
         append_log(job_id, [], f"Iniciando ({idx}/{total}): {url}")
 
         try:
-            target_dir = resolve_target_dir("study" if mode == "study" else "general", study_tag)
+            target_dir = resolve_target_dir("study" if mode in ("study", "podcast") else "general", study_tag)
             target_dir.mkdir(parents=True, exist_ok=True)
 
             before_files = {
@@ -691,6 +712,47 @@ def run_download_job(job_id: str, url_list: list[str], mode: str, loudness: str,
                 for p in target_dir.iterdir()
                 if p.is_file() and p.suffix.lower() in AUDIO_EXTS
             }
+
+            if is_document_url(url, mode):
+                ok_doc, doc_msg = download_document(
+                    url,
+                    target_dir,
+                    log_fn=lambda m: append_log(job_id, [], m),
+                    cancel_fn=lambda: is_job_cancelled(job_id),
+                )
+                append_log(job_id, [], doc_msg)
+                if ok_doc:
+                    rel_dest = target_dir.relative_to(DOWNLOAD_DIR).as_posix()
+                    dest_label = f"downloads/{rel_dest}" if rel_dest != "." else "downloads"
+                    append_log(job_id, [], f"Completado en {dest_label}: {url}")
+                continue
+
+            if is_podcast_url(url, mode):
+                ok_pod, pod_msg = download_podcast_or_audiobook(
+                    url,
+                    target_dir,
+                    log_fn=lambda m: append_log(job_id, [], m),
+                    cancel_fn=lambda: is_job_cancelled(job_id),
+                )
+                append_log(job_id, [], pod_msg)
+                if ok_pod:
+                    rel_dest = target_dir.relative_to(DOWNLOAD_DIR).as_posix()
+                    dest_label = f"downloads/{rel_dest}" if rel_dest != "." else "downloads"
+                    append_log(job_id, [], f"Completado en {dest_label}: {url}")
+                    if loudness != "none":
+                        new_audios = [
+                            p for p in target_dir.iterdir()
+                            if p.is_file()
+                            and p.suffix.lower() in AUDIO_EXTS
+                            and (p.resolve() not in before_files or p.stat().st_mtime > before_files[p.resolve()])
+                        ]
+                        for audio_p in new_audios:
+                            if is_job_cancelled(job_id):
+                                break
+                            normalize_audio_file(audio_p, loudness, env, [], job_id=job_id)
+                    continue
+                if mode == "podcast":
+                    continue
 
             if "open.spotify.com" in url:
                 fmt = "wav" if mode == "wav" else "mp3"
@@ -702,7 +764,7 @@ def run_download_job(job_id: str, url_list: list[str], mode: str, loudness: str,
             else:
                 if mode in ("mp3", "study"):
                     cmd = [
-                        "yt-dlp", "-x", "--audio-format", "mp3",
+                        _resolve_ytdlp(), "-x", "--audio-format", "mp3",
                         "--audio-quality", "0",
                         "--embed-thumbnail", "--add-metadata",
                         "--js-runtimes", "deno",
@@ -712,7 +774,7 @@ def run_download_job(job_id: str, url_list: list[str], mode: str, loudness: str,
                     ]
                 elif mode == "wav":
                     cmd = [
-                        "yt-dlp", "-x", "--audio-format", "wav",
+                        _resolve_ytdlp(), "-x", "--audio-format", "wav",
                         "--add-metadata",
                         "--js-runtimes", "deno",
                         "--download-archive", str(ARCHIVE_FILE),
@@ -721,7 +783,7 @@ def run_download_job(job_id: str, url_list: list[str], mode: str, loudness: str,
                     ]
                 else:
                     cmd = [
-                        "yt-dlp", "-f", "bv*+ba/b",
+                        _resolve_ytdlp(), "-f", "bv*+ba/b",
                         "--merge-output-format", "mp4",
                         "--js-runtimes", "deno",
                         "--download-archive", str(ARCHIVE_FILE),
@@ -1201,7 +1263,7 @@ def clear_archive():
 
 @app.post("/api/open-folder")
 def open_folder():
-    os.startfile(str(DOWNLOAD_DIR))
+    (os.startfile(str(DOWNLOAD_DIR)) if hasattr(os, "startfile") else __import__("subprocess").Popen(["/mnt/c/Windows/explorer.exe", __import__("subprocess").check_output(["/usr/bin/wslpath", "-w", str(DOWNLOAD_DIR)], text=True).strip()]))
     return {"ok": True}
 
 
@@ -1213,769 +1275,144 @@ def index():
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Manteka Universal Media Studio</title>
-<style>
-  :root { --bg: #0f172a; --card: #1e293b; --accent: #38bdf8; --green: #22c55e; --red: #f87171; --text: #f8fafc; --muted: #94a3b8; }
-  body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 24px; }
-  .container { max-width: 1020px; margin: 0 auto; }
-  h1 { margin: 0 0 6px; font-size: 1.75rem; display: flex; align-items: center; gap: 10px; }
-  .sub { color: var(--muted); margin-bottom: 20px; font-size: 0.95rem; }
-  .card { background: var(--card); border-radius: 14px; padding: 20px; margin-bottom: 20px; box-shadow: 0 10px 25px rgba(0,0,0,0.3); }
-  textarea { width: 100%; height: 120px; background: #0b1120; color: var(--text); border: 1px solid #334155; border-radius: 10px; padding: 12px; font-size: 0.95rem; box-sizing: border-box; resize: vertical; }
-  .preset-bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; padding: 10px 12px; background: #0b1120; border: 1px solid #334155; border-radius: 10px; }
-  .preset-label { font-size: 0.84rem; color: var(--muted); font-weight: 600; }
-  .controls { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 14px; align-items: center; }
-  select, input[type="text"], button { padding: 11px 16px; border-radius: 10px; border: none; font-size: 0.92rem; font-weight: 600; cursor: pointer; }
-  select, input[type="text"] { background: #0b1120; color: var(--text); border: 1px solid #334155; }
-  input[type="text"] { cursor: text; font-weight: 400; }
-  .btn-primary { background: var(--accent); color: #0f172a; }
-  .btn-primary:hover { filter: brightness(1.1); }
-  .btn-sec { background: #334155; color: var(--text); }
-  .btn-stop { background: #451a1a; color: #fca5a5; border: 1px solid #991b1b; }
-  .btn-stop:hover:not(:disabled) { background: rgba(248, 113, 113, 0.22); }
-  .btn-stop:disabled { opacity: 0.45; cursor: not-allowed; }
-  .btn-warn { background: #3b2618; color: #fbbf24; border: 1px solid #78350f; }
-  .btn-norm { background: #0c2d48; color: #7dd3fc; border: 1px solid #0369a1; padding: 5px 10px; font-size: 0.8rem; }
-  .btn-norm:hover { background: rgba(56, 189, 248, 0.2); }
-  .btn-move { background: #1e293b; color: #e2e8f0; border: 1px solid #475569; padding: 5px 10px; font-size: 0.8rem; }
-  .btn-move:hover { border-color: var(--accent); color: var(--accent); }
-  .btn-del { background: transparent; color: var(--red); border: 1px solid #475569; padding: 5px 10px; font-size: 0.8rem; }
-  .btn-del:hover { background: rgba(248, 113, 113, 0.14); border-color: var(--red); }
-  .btn-filter { background: #0b1120; color: var(--muted); border: 1px solid #334155; padding: 6px 12px; font-size: 0.82rem; }
-  .btn-filter.active { background: var(--accent); color: #0f172a; border-color: var(--accent); }
-  .console { background: #020617; color: #cbd5e1; font-family: Consolas, monospace; font-size: 0.85rem; padding: 14px; border-radius: 10px; height: 210px; overflow-y: auto; white-space: pre-wrap; border: 1px solid #1e293b; }
-  .status-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
-  .status-bar { font-weight: 600; color: var(--accent); }
-  .toast-msg { font-size: 0.84rem; color: var(--green); margin-bottom: 10px; min-height: 18px; }
-  .file-row { display: flex; flex-direction: column; padding: 12px 0; border-bottom: 1px solid #334155; gap: 8px; }
-  .file-row:last-child { border-bottom: none; }
-  .file-top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
-  .file-name { font-size: 0.92rem; word-break: break-all; }
-  .badge { background: #0b1120; color: var(--muted); padding: 4px 8px; border-radius: 6px; font-size: 0.8rem; white-space: nowrap; }
-  .lufs-badge { background: #082f49; color: #7dd3fc; border: 1px solid #0284c7; padding: 4px 8px; border-radius: 6px; font-size: 0.78rem; white-space: nowrap; }
-  a.dl-link { color: var(--green); text-decoration: none; font-weight: 600; font-size: 0.9rem; white-space: nowrap; }
-  audio { width: 100%; height: 34px; border-radius: 8px; }
-  .trim-panel { display: none; gap: 8px; flex-wrap: wrap; align-items: center; background: #0b1120; border: 1px solid #334155; border-radius: 10px; padding: 8px 10px; font-size: 0.8rem; }
-  .audit-box { display: none; margin-bottom: 12px; background: #0b1120; border: 1px solid #334155; border-radius: 12px; padding: 14px; font-size: 0.85rem; }
-  .audit-group { padding: 8px 10px; border-radius: 8px; background: #020617; border: 1px solid #1e293b; margin-top: 8px; }
-  .audit-item { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 4px 0; flex-wrap: wrap; }
-  .shortcuts-hint { font-size: 0.78rem; color: var(--muted); margin-top: 8px; }
-  .search-box { width: 100%; box-sizing: border-box; margin-bottom: 10px; padding: 9px 12px; font-size: 0.9rem; }
-  .batch-bar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; background: #0b1120; border: 1px solid #334155; border-radius: 10px; padding: 9px 12px; margin-bottom: 12px; font-size: 0.84rem; color: var(--muted); }
-  .archive-box { margin-top: 10px; margin-bottom: 12px; background: #020617; border: 1px solid #334155; border-radius: 10px; padding: 12px; font-family: Consolas, monospace; font-size: 0.82rem; color: #cbd5e1; max-height: 160px; overflow-y: auto; white-space: pre-wrap; display: none; }
-  .small-select { padding: 4px 8px; font-size: 0.78rem; border-radius: 7px; }
-  .small-input { padding: 4px 8px; font-size: 0.78rem; border-radius: 7px; width: 120px; }
-  .time-input { padding: 4px 8px; font-size: 0.78rem; border-radius: 7px; width: 82px; font-family: Consolas, monospace; }
-  .preset-select { padding: 7px 10px; font-size: 0.84rem; border-radius: 8px; min-width: 210px; }
-  .preset-input { padding: 7px 10px; font-size: 0.84rem; border-radius: 8px; width: 180px; }
-  .job-history-select { padding: 6px 10px; font-size: 0.8rem; border-radius: 8px; max-width: 250px; }
-</style>
+<link rel="stylesheet" href="/static/theme-kitt-terminator.css">
 </head>
 <body>
 <div class="container">
-  <h1>Manteka Universal Media Studio</h1>
-  <div class="sub">YouTube &bull; Spotify &bull; SoundCloud &bull; Mixcloud &bull; Bandcamp &bull; TikTok &bull; Instagram &bull; Estudio &amp; Podcasts</div>
+  <header class="mk-header">
+    <div class="mk-brand-row">
+      <div class="kitt-bar" aria-hidden="true"></div>
+      <div>
+        <h1>Manteka Universal Media Studio</h1>
+        <p class="sub">Audio · Video · PDF / Ebook · LUFS Telemetry · WSL Runtime</p>
+      </div>
+    </div>
+    <div class="mk-telemetry-pill">
+      <span data-icon="scanner" data-icon-size="14"></span>
+      <span>SYS // 8090 ONLINE</span>
+    </div>
+  </header>
 
-  <div class="card">
+  <section class="card">
     <div class="preset-bar">
-      <span class="preset-label">Presets:</span>
-      <select id="presetSelect" class="preset-select" onchange="applySelectedPreset()" title="Cargar preset guardado">
-        <option value="">&mdash; Seleccionar preset &mdash;</option>
+      <span class="preset-label"><span data-icon="save" data-icon-size="14"></span>Presets:</span>
+      <select id="presetSelect">
+        <option value="">— Seleccionar preset —</option>
       </select>
-      <input type="text" id="presetName" class="preset-input" placeholder="Nombre del preset..." />
-      <button class="btn-sec" style="padding:7px 12px; font-size:0.82rem;" onclick="saveCurrentPreset()">Guardar preset</button>
-      <button class="btn-del" style="padding:7px 12px; font-size:0.82rem;" onclick="deleteSelectedPreset()">Borrar preset</button>
+      <input id="presetNameInput" type="text" placeholder="Nombre del preset...">
+      <button type="button" id="savePresetBtn" class="btn-sec"><span data-icon="save" data-icon-size="14"></span><span>Guardar preset</span></button>
+      <button type="button" id="deletePresetBtn" class="btn-del"><span data-icon="trash" data-icon-size="14"></span><span>Borrar preset</span></button>
     </div>
 
-    <textarea id="urls" placeholder="Pega uno o varios enlaces aquí (uno por línea)..."></textarea>
+    <textarea id="urlsInput" placeholder="Pega enlaces de YouTube, Spotify, SoundCloud, Bandcamp, PDF/Ebook o portales como scribd.vpdfs.com (uno por línea)..."></textarea>
+
     <div class="controls">
-      <select id="mode" onchange="toggleStudyTag()">
+      <select id="modeSelect">
         <option value="mp3">Audio MP3 (Máxima calidad + Carátula)</option>
-        <option value="study">Estudio / Podcast / Audio largo (Carpeta Estudio)</option>
-        <option value="wav">Audio WAV (Sin pérdida / DJ &amp; Studio)</option>
-        <option value="mp4">Video MP4 (Máxima calidad)</option>
+        <option value="wav">Audio WAV (Sin pérdida)</option>
+        <option value="video">Video MP4 (Mejor calidad)</option>
+        <option value="study">Estudio / Voz / Podcast</option>
+        <option value="doc">Documento PDF / Ebook</option>
+        <option value="podcast">Podcast / Audiolibro</option>
       </select>
-      <input type="text" id="studyTag" placeholder="Subcarpeta Estudio (ej. Historia, Podcasts)" style="display:none; width: 250px;" />
-      <select id="loudness" title="Perfil de normalización de volumen en 2 pasadas">
+
+      <select id="loudnessSelect">
         <option value="none">Volumen: Original</option>
-        <option value="study">Estudio / Podcast (-16 LUFS · 2-pass)</option>
-        <option value="club">Club / DJ (-9.5 LUFS · 2-pass)</option>
+        <option value="-16">Normalizar: -16 LUFS (Estudio / Voz)</option>
+        <option value="-14">Normalizar: -14 LUFS (Streaming)</option>
+        <option value="-11.5">Normalizar: -11.5 LUFS (Vinyl Warm)</option>
+        <option value="-9.5">Normalizar: -9.5 LUFS (Club)</option>
       </select>
-      <button class="btn-primary" onclick="startDownload()">Descargar Todo</button>
-      <button class="btn-sec" onclick="openFolder()">Abrir carpeta downloads</button>
+
+      <button type="button" id="startDownloadBtn" class="btn-primary"><span data-icon="download" data-icon-size="15"></span><span>Descargar Todo</span></button>
+      <button type="button" id="openFolderBtn" class="btn-sec"><span data-icon="folder" data-icon-size="15"></span><span>Abrir carpeta downloads</span></button>
     </div>
+
     <div class="shortcuts-hint">Atajos: <strong>Ctrl + Enter</strong> descargar · <strong>/</strong> buscar en biblioteca · <strong>Esc</strong> cerrar paneles</div>
-  </div>
+  </section>
 
-  <div class="card">
-    <div class="status-row">
-      <div class="status-bar" id="status">Listo para descargar.</div>
-      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-        <select id="jobHistorySelect" class="job-history-select" onchange="inspectJobFromHistory()" title="Historial persistente en studio.db">
-          <option value="">&mdash; Tareas en studio.db &mdash;</option>
-        </select>
-        <button class="btn-sec" style="padding:6px 12px; font-size:0.82rem;" onclick="clearConsole()">Limpiar consola</button>
-        <button id="btnStop" class="btn-stop" style="padding:6px 12px; font-size:0.82rem;" onclick="stopActiveJob()" disabled>Detener</button>
-      </div>
+  <section class="card">
+    <div class="card-title-row">
+      <h2 class="card-title"><span data-icon="audio" data-icon-size="16"></span><span>Catálogo Abierto (LibriVox / Internet Archive)</span></h2>
+      <span class="sub" style="margin:0">Audiolibros y podcasts de dominio público</span>
     </div>
-    <div class="console" id="console">Esperando enlaces...</div>
-  </div>
+    <div class="controls" style="margin-top:0">
+      <input id="oaQueryInput" type="text" style="flex:1;min-width:220px" placeholder="Buscar audiolibro, autor o tema (ej. Don Quijote, Guerra del Paraguay)...">
+      <select id="oaSourceSelect">
+        <option value="librivox">LibriVox (Audiolibros)</option>
+        <option value="archive">Internet Archive (Audio)</option>
+      </select>
+      <select id="oaLangSelect">
+        <option value="Spanish">Idioma: Español</option>
+        <option value="">Idioma: Todos</option>
+        <option value="English">Idioma: Inglés</option>
+      </select>
+      <button type="button" id="oaSearchBtn" class="btn-primary"><span data-icon="search" data-icon-size="15"></span><span>Buscar</span></button>
+    </div>
+    <div id="oaResultsList" style="margin-top:12px"></div>
+  </section>
 
-  <div class="card">
-    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; gap:10px; flex-wrap:wrap;">
-      <strong>Biblioteca local (downloads)</strong>
-      <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
-        <button id="f-all" class="btn-filter active" onclick="setFilter('all')">Todos</button>
-        <button id="f-General" class="btn-filter" onclick="setFilter('General')">General</button>
-        <button id="f-Estudio" class="btn-filter" onclick="setFilter('Estudio')">Estudio</button>
-        <button class="btn-sec" style="padding:6px 12px; font-size:0.82rem;" onclick="runLibraryAudit(true)">Auditar</button>
-        <button class="btn-sec" style="padding:6px 12px; font-size:0.82rem;" onclick="toggleArchive()">Historial (<span id="archiveCount">0</span>)</button>
-        <button class="btn-warn" style="padding:6px 12px; font-size:0.82rem;" onclick="clearArchive()">Limpiar historial</button>
-        <button class="btn-warn" style="padding:6px 12px; font-size:0.82rem;" onclick="cleanTemp()">Limpiar temporales</button>
-        <button class="btn-sec" style="padding:6px 12px; font-size:0.82rem;" onclick="loadLibrary()">Actualizar lista</button>
-      </div>
-    </div>
-    <div id="libToast" class="toast-msg"></div>
-    <div id="auditBox" class="audit-box"></div>
-    <input type="text" id="searchInput" class="search-box" placeholder="Buscar por nombre de archivo, podcast, artista o tema..." oninput="renderLibrary()" />
-    <div class="batch-bar">
-      <span id="batchSummary">0 audios en la vista actual.</span>
-      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-        <select id="batchProfile" class="small-select" title="Perfil para normalizar el lote visible">
-          <option value="study">-16 LUFS (Estudio)</option>
-          <option value="club">-9.5 LUFS (Club)</option>
+  <section class="card">
+    <div class="card-title-row">
+      <div id="statusText" class="status-line"><span data-icon="scanner" data-icon-size="15"></span><span>Listo para descargar.</span></div>
+      <div class="lib-actions">
+        <select id="jobsSelect">
+          <option value="">— Tareas en studio.db —</option>
         </select>
-        <button class="btn-norm" onclick="normalizeVisibleBatch()">Normalizar visibles</button>
+        <button type="button" id="clearConsoleBtn" class="btn-sec"><span data-icon="terminal" data-icon-size="14"></span><span>Limpiar consola</span></button>
+        <button type="button" id="stopBtn" class="btn-stop" disabled><span data-icon="stop" data-icon-size="14"></span><span>Detener</span></button>
       </div>
     </div>
+    <div id="consoleBox" class="console">Esperando enlaces...</div>
+  </section>
+
+  <section class="card">
+    <div class="card-title-row">
+      <h2 class="card-title"><span data-icon="folder" data-icon-size="16"></span><span>Biblioteca local (downloads)</span></h2>
+    </div>
+
+    <div class="lib-toolbar">
+      <button type="button" class="btn-filter active" data-filter="all">Todos</button>
+      <button type="button" class="btn-filter" data-filter="general">General</button>
+      <button type="button" class="btn-filter" data-filter="estudio">Estudio</button>
+      <button type="button" id="auditBtn" class="btn-sec"><span data-icon="audit" data-icon-size="14"></span><span>Auditar</span></button>
+      <button type="button" id="archiveBtn" class="btn-sec"><span data-icon="history" data-icon-size="14"></span><span id="archiveCountBadge">Historial (0)</span></button>
+      <button type="button" id="clearArchiveBtn" class="btn-warn"><span data-icon="broom" data-icon-size="14"></span><span>Limpiar historial</span></button>
+      <button type="button" id="cleanTempBtn" class="btn-warn"><span data-icon="broom" data-icon-size="14"></span><span>Limpiar temporales</span></button>
+      <button type="button" id="refreshLibBtn" class="btn-sec"><span data-icon="refresh" data-icon-size="14"></span><span>Actualizar lista</span></button>
+    </div>
+
     <div id="archiveBox" class="archive-box"></div>
-    <div id="library">Cargando...</div>
-  </div>
+
+    <input id="searchInput" class="lib-search" type="text" placeholder="Buscar por nombre de archivo, podcast, artista, PDF o tema...">
+
+    <div class="lib-summary">
+      <span id="librarySummaryText">Cargando biblioteca...</span>
+      <div class="lib-actions">
+        <select id="batchLufsSelect">
+          <option value="-16">-16 LUFS (Estudio)</option>
+          <option value="-14">-14 LUFS (Streaming)</option>
+          <option value="-11.5">-11.5 LUFS (Vinyl Warm)</option>
+          <option value="-9.5">-9.5 LUFS (Club)</option>
+        </select>
+        <button type="button" id="batchNormBtn" class="btn-norm"><span data-icon="lufs" data-icon-size="14"></span><span>Normalizar visibles</span></button>
+      </div>
+    </div>
+
+    <div id="libraryList"></div>
+  </section>
 </div>
 
-<script>
-let eventSource = null;
-let pollFallbackTimer = null;
-let activeJobId = null;
-let lastSeenLogId = 0;
-let allFiles = [];
-let visibleFiles = [];
-let allPresets = [];
-let lufsCache = {};
-let currentFilter = 'all';
-let toastTimer = null;
-
-function showToast(msg) {
-  const el = document.getElementById('libToast');
-  el.textContent = msg || '';
-  if (toastTimer) clearTimeout(toastTimer);
-  if (msg) {
-    toastTimer = setTimeout(() => { el.textContent = ''; }, 4000);
-  }
-}
-
-async function runLibraryAudit(toggleVisible = true) {
-  const box = document.getElementById('auditBox');
-  if (toggleVisible && box.style.display === 'block') {
-    box.style.display = 'none';
-    return;
-  }
-  showToast('Auditando duplicados y archivos temporales...');
-  const res = await fetch('/api/audit');
-  const data = await res.json();
-  if (data.error) return alert(data.error);
-
-  const exact = data.exact_duplicates || [];
-  const similar = data.similar_duplicates || [];
-  const temps = data.temp_files || [];
-  const tiny = data.tiny_files || [];
-
-  let html = `<div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
-    <strong>Auditoría de biblioteca (${data.total_media || 0} archivos media)</strong>
-    <button class="btn-sec" style="padding:4px 10px; font-size:0.78rem;" onclick="document.getElementById('auditBox').style.display='none'">Cerrar</button>
-  </div>`;
-
-  if (exact.length) {
-    html += `<div class="audit-group"><strong style="color:#fbbf24;">Duplicados exactos (mismo contenido SHA-256): ${exact.length} grupo(s)</strong>`;
-    for (const g of exact) {
-      html += `<div style="margin-top:6px; color:#94a3b8; font-size:0.78rem;">Hash ${escapeAttr(g.hash_short)}</div>`;
-      for (const it of g.items) {
-        html += `<div class="audit-item">
-          <span>${escapeAttr(it.rel_path)} <span class="badge">${it.size_mb} MB</span></span>
-          <button class="btn-del" onclick="deleteFile('${escapeAttr(it.rel_path)}', '${escapeAttr(it.name)}')">Eliminar</button>
-        </div>`;
-      }
-    }
-    html += `</div>`;
-  }
-
-  if (similar.length) {
-    html += `<div class="audit-group"><strong style="color:#7dd3fc;">Posibles duplicados por título similar: ${similar.length} grupo(s)</strong>`;
-    for (const g of similar) {
-      html += `<div style="margin-top:6px; color:#94a3b8; font-size:0.78rem;">Clave: ${escapeAttr(g.norm_key)}</div>`;
-      for (const it of g.items) {
-        html += `<div class="audit-item">
-          <span>${escapeAttr(it.rel_path)} <span class="badge">${it.size_mb} MB</span></span>
-          <button class="btn-del" onclick="deleteFile('${escapeAttr(it.rel_path)}', '${escapeAttr(it.name)}')">Eliminar</button>
-        </div>`;
-      }
-    }
-    html += `</div>`;
-  }
-
-  if (temps.length || tiny.length) {
-    html += `<div class="audit-group"><strong style="color:#fca5a5;">Temporales (${temps.length}) y archivos &lt; 1 KB (${tiny.length})</strong>`;
-    for (const t of temps) {
-      html += `<div class="audit-item"><span>[Temp] ${escapeAttr(t.rel_path)} (${t.size_mb} MB)</span></div>`;
-    }
-    for (const m of tiny) {
-      html += `<div class="audit-item">
-        <span>[Tiny] ${escapeAttr(m.rel_path)} (${m.size_bytes} B)</span>
-        <button class="btn-del" onclick="deleteFile('${escapeAttr(m.rel_path)}', '${escapeAttr(m.name)}')">Eliminar</button>
-      </div>`;
-    }
-    html += `</div>`;
-  }
-
-  if (!exact.length && !similar.length && !temps.length && !tiny.length) {
-    html += `<div style="margin-top:8px; color:#22c55e;">Biblioteca limpia: no se detectaron duplicados ni residuos.</div>`;
-  }
-
-  box.innerHTML = html;
-  box.style.display = 'block';
-  showToast('Auditoría completada.');
-}
-
-function renderPresetsDropdown(selectedName = '') {
-  const sel = document.getElementById('presetSelect');
-  sel.innerHTML = '<option value="">&mdash; Seleccionar preset &mdash;</option>' + allPresets.map(p => {
-    const isSel = selectedName && p.name.toLowerCase() === selectedName.toLowerCase();
-    return `<option value="${escapeAttr(p.name)}" ${isSel ? 'selected' : ''}>${escapeAttr(p.name)}</option>`;
-  }).join('');
-}
-
-async function loadPresets(selectedName = '') {
-  const res = await fetch('/api/presets');
-  const data = await res.json();
-  allPresets = data.presets || [];
-  renderPresetsDropdown(selectedName);
-}
-
-function applySelectedPreset() {
-  const name = document.getElementById('presetSelect').value;
-  if (!name) return;
-  const preset = allPresets.find(p => p.name === name);
-  if (!preset) return;
-  document.getElementById('presetName').value = preset.name;
-  document.getElementById('mode').value = preset.mode || 'mp3';
-  document.getElementById('loudness').value = preset.loudness || 'none';
-  document.getElementById('studyTag').value = preset.study_tag || '';
-  toggleStudyTag();
-  showToast('Preset aplicado: ' + preset.name);
-}
-
-async function saveCurrentPreset() {
-  const name = (document.getElementById('presetName').value || document.getElementById('presetSelect').value || '').trim();
-  if (!name) return alert('Escribe un nombre para guardar el preset.');
-  const mode = document.getElementById('mode').value;
-  const loudness = document.getElementById('loudness').value;
-  const study_tag = document.getElementById('studyTag').value;
-
-  const res = await fetch('/api/presets', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({name, mode, loudness, study_tag})
-  });
-  const data = await res.json();
-  if (data.error) return alert(data.error);
-  allPresets = data.presets || [];
-  const savedName = data.saved ? data.saved.name : name;
-  document.getElementById('presetName').value = savedName;
-  renderPresetsDropdown(savedName);
-  showToast('Preset guardado: ' + savedName);
-}
-
-async function deleteSelectedPreset() {
-  const name = (document.getElementById('presetSelect').value || document.getElementById('presetName').value || '').trim();
-  if (!name) return alert('Selecciona o escribe el nombre del preset a borrar.');
-  if (!confirm('¿Eliminar el preset "' + name + '"?')) return;
-
-  const res = await fetch('/api/presets/delete', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({name})
-  });
-  const data = await res.json();
-  if (data.error) return alert(data.error);
-  allPresets = data.presets || [];
-  document.getElementById('presetName').value = '';
-  renderPresetsDropdown('');
-  showToast('Preset eliminado: ' + name);
-}
-
-function toggleTrimPanel(idx) {
-  const panel = document.getElementById('trim-panel-' + idx);
-  if (!panel) return;
-  panel.style.display = panel.style.display === 'flex' ? 'none' : 'flex';
-}
-
-async function runTrimFile(relPath, idx) {
-  const start_time = document.getElementById('trim-start-' + idx).value;
-  const end_time = document.getElementById('trim-end-' + idx).value;
-  const output_format = document.getElementById('trim-fmt-' + idx).value;
-  const dest_root = document.getElementById('trim-dest-' + idx).value;
-  const study_tag = dest_root === 'study' ? document.getElementById('trim-sub-' + idx).value : '';
-
-  showToast('Generando recorte/extracción...');
-  const res = await fetch('/api/trim-file', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({rel_path: relPath, start_time, end_time, output_format, dest_root, study_tag})
-  });
-  const data = await res.json();
-  if (data.error) return alert(data.error);
-  showToast(data.message || 'Recorte generado.');
-  loadLibrary();
-}
-
-function clearConsole() {
-  if (activeJobId) return;
-  document.getElementById('console').textContent = 'Consola limpia.';
-  document.getElementById('status').textContent = 'Listo para descargar.';
-}
-
-function setStopEnabled(enabled) {
-  document.getElementById('btnStop').disabled = !enabled;
-}
-
-function toggleStudyTag() {
-  const mode = document.getElementById('mode').value;
-  document.getElementById('studyTag').style.display = mode === 'study' ? 'inline-block' : 'none';
-}
-
-function toggleMoveSubtag(idx) {
-  const root = document.getElementById('move-root-' + idx).value;
-  const subInput = document.getElementById('move-sub-' + idx);
-  subInput.style.display = root === 'study' ? 'inline-block' : 'none';
-}
-
-function setFilter(folder) {
-  currentFilter = folder;
-  for (const id of ['f-all', 'f-General', 'f-Estudio']) {
-    document.getElementById(id).classList.remove('active');
-  }
-  document.getElementById('f-' + folder).classList.add('active');
-  renderLibrary();
-}
-
-function appendConsoleLine(msg) {
-  const box = document.getElementById('console');
-  if (box.textContent === 'Esperando enlaces...' || box.textContent === 'Consola limpia.') {
-    box.textContent = msg;
-  } else {
-    box.textContent += (box.textContent ? String.fromCharCode(10) : '') + msg;
-  }
-  box.scrollTop = box.scrollHeight;
-}
-
-function cleanupStreams() {
-  if (eventSource) {
-    eventSource.close();
-    eventSource = null;
-  }
-  if (pollFallbackTimer) {
-    clearInterval(pollFallbackTimer);
-    pollFallbackTimer = null;
-  }
-}
-
-async function finalizeJobView(statusText) {
-  cleanupStreams();
-  activeJobId = null;
-  setStopEnabled(false);
-  if (statusText) {
-    document.getElementById('status').textContent = statusText;
-  }
-  lufsCache = {};
-  await loadJobsHistory();
-  loadLibrary();
-  loadArchiveInfo(false);
-}
-
-async function pollStatusOnce(jobId) {
-  const res = await fetch('/api/status/' + jobId);
-  if (!res.ok) return;
-  const data = await res.json();
-  document.getElementById('status').textContent = data.current || '';
-  if (Array.isArray(data.logs) && data.logs.length) {
-    const box = document.getElementById('console');
-    box.textContent = data.logs.join(String.fromCharCode(10));
-    box.scrollTop = box.scrollHeight;
-  }
-  if (typeof data.last_log_id === 'number') {
-    lastSeenLogId = Math.max(lastSeenLogId, data.last_log_id);
-  }
-  if (data.status === 'completed' || data.status === 'cancelled' || data.status === 'interrupted') {
-    await finalizeJobView(data.current);
-  }
-}
-
-async function attachJob(jobId, resetConsole = true) {
-  cleanupStreams();
-  activeJobId = jobId;
-  lastSeenLogId = 0;
-  setStopEnabled(true);
-  if (resetConsole) {
-    document.getElementById('console').textContent = '';
-  }
-  await loadJobsHistory(jobId);
-
-  const initialRes = await fetch('/api/status/' + jobId);
-  if (initialRes.ok) {
-    const snap = await initialRes.json();
-    document.getElementById('status').textContent = snap.current || '';
-    if (Array.isArray(snap.logs) && snap.logs.length) {
-      const box = document.getElementById('console');
-      box.textContent = snap.logs.join(String.fromCharCode(10));
-      box.scrollTop = box.scrollHeight;
-    }
-    if (typeof snap.last_log_id === 'number') {
-      lastSeenLogId = snap.last_log_id;
-    }
-    if (snap.status === 'completed' || snap.status === 'cancelled' || snap.status === 'interrupted') {
-      await finalizeJobView(snap.current);
-      return;
-    }
-  }
-
-  if (typeof EventSource !== 'undefined') {
-    eventSource = new EventSource('/api/stream/' + jobId + '?after_id=' + lastSeenLogId);
-    eventSource.addEventListener('log', (ev) => {
-      try {
-        const d = JSON.parse(ev.data);
-        if (typeof d.id === 'number') lastSeenLogId = Math.max(lastSeenLogId, d.id);
-        if (d.msg) appendConsoleLine(d.msg);
-      } catch (_) {}
-    });
-    eventSource.addEventListener('state', (ev) => {
-      try {
-        const d = JSON.parse(ev.data);
-        if (d.current) document.getElementById('status').textContent = d.current;
-      } catch (_) {}
-    });
-    eventSource.addEventListener('done', async (ev) => {
-      let cur = '';
-      try {
-        const d = JSON.parse(ev.data);
-        cur = d.current || '';
-      } catch (_) {}
-      await finalizeJobView(cur);
-    });
-    eventSource.onerror = () => {
-      if (!pollFallbackTimer && activeJobId) {
-        pollFallbackTimer = setInterval(() => pollStatusOnce(jobId), 1500);
-      }
-    };
-  } else {
-    pollFallbackTimer = setInterval(() => pollStatusOnce(jobId), 1000);
-  }
-}
-
-async function loadJobsHistory(selectedId = '') {
-  const res = await fetch('/api/jobs?limit=20');
-  if (!res.ok) return;
-  const data = await res.json();
-  const list = data.jobs || [];
-  const sel = document.getElementById('jobHistorySelect');
-  const currentVal = selectedId || sel.value;
-  sel.innerHTML = '<option value="">&mdash; Tareas en studio.db &mdash;</option>' + list.map(j => {
-    const label = `${j.job_id} · ${j.kind} · ${j.status}`;
-    const isSel = currentVal && j.job_id === currentVal;
-    return `<option value="${escapeAttr(j.job_id)}" ${isSel ? 'selected' : ''}>${escapeAttr(label)}</option>`;
-  }).join('');
-}
-
-async function inspectJobFromHistory() {
-  const jobId = document.getElementById('jobHistorySelect').value;
-  if (!jobId) return;
-  if (activeJobId && activeJobId !== jobId) {
-    cleanupStreams();
-    activeJobId = null;
-    setStopEnabled(false);
-  }
-  const res = await fetch('/api/status/' + jobId);
-  if (!res.ok) return;
-  const snap = await res.json();
-  document.getElementById('status').textContent = `[${jobId}] ${snap.status}: ${snap.current || ''}`;
-  const box = document.getElementById('console');
-  box.textContent = (snap.logs || []).join(String.fromCharCode(10)) || '(Sin líneas de consola registradas)';
-  box.scrollTop = box.scrollHeight;
-}
-
-async function startDownload() {
-  const urls = document.getElementById('urls').value;
-  const mode = document.getElementById('mode').value;
-  const loudness = document.getElementById('loudness').value;
-  const study_tag = document.getElementById('studyTag').value;
-  if (!urls.trim()) return alert('Pega al menos un enlace primero.');
-
-  const res = await fetch('/api/download', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({urls, mode, loudness, study_tag})
-  });
-  const data = await res.json();
-  if (data.error) return alert(data.error);
-
-  document.getElementById('urls').value = '';
-  attachJob(data.job_id, true);
-}
-
-async function stopActiveJob() {
-  if (!activeJobId) return;
-  setStopEnabled(false);
-  await fetch('/api/cancel/' + activeJobId, {method: 'POST'});
-}
-
-async function measureAudioLufs(relPath) {
-  showToast('Midendo sonoridad LUFS...');
-  const res = await fetch('/api/analyze-lufs?rel_path=' + encodeURIComponent(relPath));
-  const data = await res.json();
-  if (data.error) return alert(data.error);
-  lufsCache[relPath] = `${data.integrated_lufs} LUFS · pico ${data.true_peak_dbtp} dBTP`;
-  showToast(`Medido: ${lufsCache[relPath]}`);
-  renderLibrary();
-}
-
-async function normalizeVisibleBatch() {
-  const audios = visibleFiles.filter(f => f.is_audio).map(f => f.rel_path);
-  if (!audios.length) return alert('No hay archivos de audio en el filtro actual.');
-  const profile = document.getElementById('batchProfile').value;
-  const label = profile === 'club' ? '-9.5 LUFS' : '-16 LUFS';
-  if (!confirm('¿Normalizar en 2 pasadas ' + audios.length + ' audio(s) visibles a ' + label + '?')) return;
-
-  const res = await fetch('/api/normalize-batch', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({rel_paths: audios, profile})
-  });
-  const data = await res.json();
-  if (data.error) return alert(data.error);
-  attachJob(data.job_id, true);
-}
-
-async function moveFile(relPath, idx, name) {
-  const dest_root = document.getElementById('move-root-' + idx).value;
-  const study_tag = dest_root === 'study' ? document.getElementById('move-sub-' + idx).value : '';
-  const res = await fetch('/api/move-file', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({rel_path: relPath, dest_root, study_tag})
-  });
-  const data = await res.json();
-  if (data.error) return alert(data.error);
-  if (lufsCache[relPath] && data.rel_path) {
-    lufsCache[data.rel_path] = lufsCache[relPath];
-    delete lufsCache[relPath];
-  }
-  showToast(data.message || ('Movido: ' + name));
-  loadLibrary();
-}
-
-async function normalizeFile(relPath, idx, name) {
-  const sel = document.getElementById('norm-sel-' + idx);
-  const profile = sel ? sel.value : 'study';
-  const label = profile === 'club' ? '-9.5 LUFS' : '-16 LUFS';
-  if (!confirm('¿Normalizar en 2 pasadas "' + name + '" a ' + label + '?')) return;
-
-  const res = await fetch('/api/normalize-file', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({rel_path: relPath, profile})
-  });
-  const data = await res.json();
-  if (data.error) return alert(data.error);
-  delete lufsCache[relPath];
-  showToast(data.message || ('Normalizado a ' + label));
-  loadLibrary();
-}
-
-async function deleteFile(relPath, name) {
-  if (!confirm('¿Eliminar "' + name + '" del disco?')) return;
-  const res = await fetch('/api/delete-file', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({rel_path: relPath})
-  });
-  const data = await res.json();
-  if (data.error) return alert(data.error);
-  delete lufsCache[relPath];
-  showToast('Eliminado: ' + name);
-  loadLibrary();
-  const auditBox = document.getElementById('auditBox');
-  if (auditBox && auditBox.style.display === 'block') {
-    runLibraryAudit(false);
-  }
-}
-
-async function cleanTemp() {
-  const res = await fetch('/api/clean-temp', {method: 'POST'});
-  const data = await res.json();
-  showToast('Temporales eliminados: ' + (data.removed_count || 0));
-  loadLibrary();
-}
-
-async function loadArchiveInfo(toggleBox = false) {
-  const res = await fetch('/api/archive');
-  const data = await res.json();
-  document.getElementById('archiveCount').textContent = data.count || 0;
-  const box = document.getElementById('archiveBox');
-  const entries = data.entries || [];
-  box.textContent = entries.length
-    ? 'Últimas entradas en historial_descargas.txt:' + String.fromCharCode(10) + '' + entries.join(String.fromCharCode(10))
-    : 'historial_descargas.txt está vacío.';
-  if (toggleBox) {
-    box.style.display = box.style.display === 'block' ? 'none' : 'block';
-  }
-}
-
-async function toggleArchive() {
-  await loadArchiveInfo(true);
-}
-
-async function clearArchive() {
-  const current = parseInt(document.getElementById('archiveCount').textContent || '0', 10);
-  if (!confirm('¿Vaciar historial_descargas.txt (' + current + ' registros)? Podrás volver a descargar enlaces anteriores.')) return;
-  const res = await fetch('/api/clear-archive', {method: 'POST'});
-  const data = await res.json();
-  await loadArchiveInfo(false);
-  showToast('Registros eliminados del historial: ' + (data.cleared_count || 0));
-}
-
-async function openFolder() {
-  await fetch('/api/open-folder', {method: 'POST'});
-}
-
-function escapeAttr(str) {
-  return String(str).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&#39;').replace(/</g, '&lt;');
-}
-
-function renderLibrary() {
-  const lib = document.getElementById('library');
-  const q = (document.getElementById('searchInput').value || '').trim().toLowerCase();
-
-  visibleFiles = allFiles.filter(f => {
-    const matchFolder =
-      currentFilter === 'all' ||
-      (currentFilter === 'Estudio' && f.is_study) ||
-      (currentFilter === 'General' && !f.is_study);
-    const matchText = !q || f.name.toLowerCase().includes(q) || f.folder.toLowerCase().includes(q);
-    return matchFolder && matchText;
-  });
-
-  const audioCount = visibleFiles.filter(f => f.is_audio).length;
-  document.getElementById('batchSummary').textContent =
-    visibleFiles.length + ' archivo(s) visibles · ' + audioCount + ' audio(s) listos para lote.';
-
-  if (!visibleFiles.length) {
-    lib.innerHTML = '<div style="color:#94a3b8;">No hay archivos que coincidan con el filtro.</div>';
-    return;
-  }
-  lib.innerHTML = visibleFiles.map((f, idx) => {
-    const defaultRoot = f.is_study ? 'general' : 'study';
-    const lufsText = lufsCache[f.rel_path];
-    return `
-    <div class="file-row">
-      <div class="file-top">
-        <div class="file-name"><strong>[${escapeAttr(f.folder)}]</strong> ${escapeAttr(f.name)}</div>
-        <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
-          ${lufsText ? `<span class="lufs-badge">${escapeAttr(lufsText)}</span>` : ''}
-          <span class="badge">${f.size_mb} MB</span>
-          <select id="move-root-${idx}" class="small-select" onchange="toggleMoveSubtag(${idx})" title="Carpeta destino">
-            <option value="study" ${defaultRoot === 'study' ? 'selected' : ''}>Estudio</option>
-            <option value="general" ${defaultRoot === 'general' ? 'selected' : ''}>General</option>
-          </select>
-          <input type="text" id="move-sub-${idx}" class="small-input" placeholder="Subcarpeta" style="display:${defaultRoot === 'study' ? 'inline-block' : 'none'};" />
-          <button class="btn-move" onclick="moveFile('${escapeAttr(f.rel_path)}', ${idx}, '${escapeAttr(f.name)}')">Mover</button>
-          <button class="btn-move" onclick="toggleTrimPanel(${idx})">Recortar</button>
-          ${f.is_audio ? `
-            <button class="btn-move" onclick="measureAudioLufs('${escapeAttr(f.rel_path)}')">Medir LUFS</button>
-            <select id="norm-sel-${idx}" class="small-select" title="Perfil para re-normalizar">
-              <option value="study">-16 LUFS</option>
-              <option value="club">-9.5 LUFS</option>
-            </select>
-            <button class="btn-norm" onclick="normalizeFile('${escapeAttr(f.rel_path)}', ${idx}, '${escapeAttr(f.name)}')">Normalizar</button>
-          ` : ''}
-          <a class="dl-link" href="${escapeAttr(f.url)}" download>Guardar</a>
-          <button class="btn-del" onclick="deleteFile('${escapeAttr(f.rel_path)}', '${escapeAttr(f.name)}')">Eliminar</button>
-        </div>
-      </div>
-      <div id="trim-panel-${idx}" class="trim-panel">
-        <span>Inicio:</span>
-        <input type="text" id="trim-start-${idx}" class="time-input" value="00:00" placeholder="MM:SS" />
-        <span>Fin:</span>
-        <input type="text" id="trim-end-${idx}" class="time-input" value="" placeholder="fin" />
-        <span>Salida:</span>
-        <select id="trim-fmt-${idx}" class="small-select">
-          <option value="auto">Auto</option>
-          <option value="mp3">MP3 320k</option>
-          <option value="wav">WAV</option>
-          ${f.is_video ? '<option value="mp4">MP4</option>' : ''}
-        </select>
-        <span>Destino:</span>
-        <select id="trim-dest-${idx}" class="small-select">
-          <option value="same">Misma carpeta</option>
-          <option value="study">Estudio</option>
-          <option value="general">General</option>
-        </select>
-        <input type="text" id="trim-sub-${idx}" class="small-input" placeholder="Subcarpeta" />
-        <button class="btn-primary" style="padding:5px 11px; font-size:0.78rem;" onclick="runTrimFile('${escapeAttr(f.rel_path)}', ${idx})">Generar recorte</button>
-      </div>
-      ${f.is_audio ? `<audio controls preload="none" src="${escapeAttr(f.url)}"></audio>` : ''}
-    </div>
-  `}).join('');
-}
-
-async function loadLibrary() {
-  const res = await fetch('/api/library');
-  const data = await res.json();
-  allFiles = data.files || [];
-  renderLibrary();
-}
-
-document.addEventListener('keydown', (ev) => {
-  const tag = (ev.target && ev.target.tagName) ? ev.target.tagName.toLowerCase() : '';
-  const isTyping = tag === 'input' || tag === 'textarea' || tag === 'select';
-
-  if (ev.ctrlKey && !ev.altKey && !ev.metaKey && ev.key === 'Enter') {
-    ev.preventDefault();
-    startDownload();
-    return;
-  }
-
-  if (!isTyping && ev.key === '/') {
-    ev.preventDefault();
-    const search = document.getElementById('searchInput');
-    if (search) {
-      search.focus();
-      search.select();
-    }
-    return;
-  }
-
-  if (ev.key === 'Escape') {
-    document.getElementById('auditBox').style.display = 'none';
-    document.getElementById('archiveBox').style.display = 'none';
-    document.querySelectorAll('.trim-panel').forEach(p => { p.style.display = 'none'; });
-  }
-});
-
-loadPresets();
-loadJobsHistory();
-loadLibrary();
-loadArchiveInfo(false);
-</script>
+<script src="/static/icons.js"></script>
+<script src="/static/studio.js"></script>
 </body>
-</html>"""
+</html>
+"""
+
+
+from open_audio_sources import router as _open_audio_router
+app.include_router(_open_audio_router)
+
 
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=8090)

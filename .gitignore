@@ -4,3 +4,7 @@ UniversalDownloader.exe
 __pycache__/
 *.pyc
 .env
+studio.db
+*.bak*
+HANDOFF.md.old
+presets.json
