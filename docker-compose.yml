@@ -1,0 +1,20 @@
+services:
+  kiri-media-studio:
+    build: .
+    image: kiri-media-studio:local
+    container_name: kiri-media-studio
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8090:8090"
+    environment:
+      - APP_HOST=0.0.0.0
+      - APP_PORT=8090
+    volumes:
+      - ./downloads:/app/downloads
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/').read()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

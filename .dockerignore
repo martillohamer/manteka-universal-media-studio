@@ -1,0 +1,10 @@
+.git
+.gitignore
+downloads
+data
+main.go
+start_studio.bat
+README.md
+LICENSE
+__pycache__
+*.pyc

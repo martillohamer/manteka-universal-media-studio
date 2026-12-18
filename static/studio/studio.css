@@ -1,0 +1,20 @@
+:root {
+  --bg: #0c0f14; --panel: #141922; --line: #263042;
+  --text: #e6edf7; --muted: #8fa1b8; --accent: #22c55e;
+}
+* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, sans-serif; background: var(--bg); color: var(--text); padding: 16px; }
+.topbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+h1, h2, h3 { margin: 0 0 10px; font-size: 15px; }
+button, select, input { background: #0e131b; color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; font-size: 13px; }
+button { cursor: pointer; }
+button.primary { background: var(--accent); color: #06130b; border: none; font-weight: 600; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+.decks { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.deck { border: 1px solid var(--line); border-radius: 8px; padding: 10px; background: #0f141c; }
+.playlist { max-height: 210px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; }
+.track { display: flex; justify-content: space-between; gap: 8px; padding: 6px 8px; border-bottom: 1px solid #1b2330; font-size: 12px; }
+canvas { width: 100%; height: 72px; background: #090c10; border-radius: 6px; border: 1px solid var(--line); }
+.mono { font-family: ui-monospace, monospace; font-size: 12px; color: var(--muted); }
