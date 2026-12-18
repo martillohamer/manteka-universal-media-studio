@@ -1,7 +1,7 @@
 <!doctype html><html lang="es"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1.0"/>
 <title>KIRI Studio</title><link rel="stylesheet" href="/static/studio/studio.css"/></head><body>
 <div class="topbar"><div><h1>KIRI Studio</h1><div class="mono">Winamp · Mesa DJ · Cabina</div></div>
-<div class="row"><a href="/"><button>← Descargas</button></a><button id="btn-refresh" class="primary">Actualizar</button></div></div>
+<div class="row"><a href="/"><button>← Descargas</button></a><button id="btn-refresh" class="primary">Actualizar</button><button id="btn-midi">MIDI</button><button id="btn-midi-learn-xf">Learn XF</button><span id="midi-status" class="mono">MIDI: off</span></div></div>
 <div class="grid">
   <section class="card"><h2>Winamp</h2><canvas id="winamp-canvas"></canvas>
     <audio id="winamp-audio" controls style="width:100%;margin:8px 0;"></audio>
@@ -26,6 +26,7 @@
 import { WinampPlayer } from "/static/studio/winamp.js";
 import { DjMixer } from "/static/studio/dj-decks.js";
 import { RecordingBooth } from "/static/studio/booth.js";
+import { NviiMidiBridge } from "/static/studio/midi-nvii.js";
 const winamp = new WinampPlayer({ audioEl: document.getElementById("winamp-audio"), canvasEl: document.getElementById("winamp-canvas"), listEl: document.getElementById("wa-playlist"), statusEl: document.getElementById("wa-status") });
 const mixer = new DjMixer();
 const booth = new RecordingBooth({ statusEl: document.getElementById("booth-status"), onSaved: loadLibrary });
@@ -83,5 +84,12 @@ function drawMeters(now) {
 }
 requestAnimationFrame(drawMeters);
 
+const midiBridge = new NviiMidiBridge({
+  mixer,
+  onStatus: (msg) => { const el = document.getElementById("midi-status"); if (el) el.textContent = msg; },
+  onLog: (line) => console.debug("[MIDI]", line),
+});
+document.getElementById("btn-midi").onclick = () => midiBridge.init().catch(() => {});
+document.getElementById("btn-midi-learn-xf").onclick = () => midiBridge.armLearn("xfade");
 loadLibrary();
 </script></body></html>
