@@ -1,0 +1,81 @@
+export const FX_PROFILES = {
+  club: { low: 4.5, mid: -1.0, high: 3.0, gain: 1.15 },
+  broadcast: { low: 1.5, mid: 2.5, high: 2.0, gain: 1.0 },
+  vinyl: { low: 2.5, mid: 0.5, high: -2.5, gain: 0.95 },
+};
+export class DjMixer {
+  constructor() {
+    this.ctx = null; this.masterGain = null; this.destStream = null; this.analyserL = null; this.analyserR = null; this._bufL = null; this._bufR = null;
+    this.xfA = null; this.xfB = null;
+    this.decks = { A: this.mkDeck(), B: this.mkDeck() };
+  }
+  mkDeck() { const audio = new Audio(); audio.crossOrigin = "anonymous"; return { audio, low: null, mid: null, high: null, gain: null, src: null }; }
+  ensureGraph() {
+    if (this.ctx) return;
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    this.ctx = new AudioCtx();
+    this.masterGain = this.ctx.createGain();
+    this.xfA = this.ctx.createGain(); this.xfB = this.ctx.createGain();
+    this.destStream = this.ctx.createMediaStreamDestination();
+    this.xfA.connect(this.masterGain); this.xfB.connect(this.masterGain);
+    this.masterGain.connect(this.ctx.destination); this.masterGain.connect(this.destStream);
+    const splitter = this.ctx.createChannelSplitter(2);
+    this.analyserL = this.ctx.createAnalyser(); this.analyserR = this.ctx.createAnalyser();
+    this.analyserL.fftSize = this.analyserR.fftSize = 2048;
+    this.analyserL.smoothingTimeConstant = this.analyserR.smoothingTimeConstant = 0.2;
+    this.masterGain.connect(splitter);
+    splitter.connect(this.analyserL, 0); splitter.connect(this.analyserR, 1);
+    this._bufL = new Float32Array(2048); this._bufR = new Float32Array(2048);
+    for (const k of ["A", "B"]) {
+      const d = this.decks[k];
+      d.src = this.ctx.createMediaElementSource(d.audio);
+      d.low = this.ctx.createBiquadFilter(); d.low.type = "lowshelf"; d.low.frequency.value = 180;
+      d.mid = this.ctx.createBiquadFilter(); d.mid.type = "peaking"; d.mid.frequency.value = 1000;
+      d.high = this.ctx.createBiquadFilter(); d.high.type = "highshelf"; d.high.frequency.value = 4500;
+      d.gain = this.ctx.createGain();
+      d.src.connect(d.low); d.low.connect(d.mid); d.mid.connect(d.high); d.high.connect(d.gain);
+      d.gain.connect(k === "A" ? this.xfA : this.xfB);
+    }
+    this.setCrossfader(0.5);
+  }
+  loadDeck(k, url) { this.ensureGraph(); this.decks[k].audio.src = url; this.decks[k].audio.load(); }
+  toggleDeck(k) {
+    this.ensureGraph(); if (this.ctx.state === "suspended") this.ctx.resume();
+    const a = this.decks[k].audio; a.paused ? a.play().catch(() => {}) : a.pause();
+  }
+  setRate(k, r) { this.decks[k].audio.playbackRate = Number(r) || 1; }
+  applyProfile(key) {
+    const p = FX_PROFILES[key] || FX_PROFILES.club;
+    for (const k of ["A", "B"]) {
+      const d = this.decks[k];
+      if (!d.low) continue;
+      d.low.gain.value = p.low; d.mid.gain.value = p.mid; d.high.gain.value = p.high; d.gain.gain.value = p.gain;
+    }
+  }
+  setCrossfader(pos) {
+    if (!this.xfA) return;
+    const x = Math.min(1, Math.max(0, Number(pos)));
+    this.xfA.gain.value = Math.cos(x * Math.PI * 0.5);
+    this.xfB.gain.value = Math.sin(x * Math.PI * 0.5);
+  }
+  getLevels() {
+    const empty = { rms: 0, peak: 0, dbRms: -120, dbPeak: -120, clip: false };
+    if (!this.ctx || !this.analyserL || !this.analyserR || this.ctx.state !== "running") {
+      return { L: empty, R: empty };
+    }
+    const read = (analyser, buf) => {
+      analyser.getFloatTimeDomainData(buf);
+      let sum = 0, peak = 0;
+      for (let i = 0; i < buf.length; i++) {
+        const v = buf[i], a = v < 0 ? -v : v;
+        if (a > peak) peak = a;
+        sum += v * v;
+      }
+      const rms = Math.sqrt(sum / buf.length);
+      const dbRms = rms > 1e-6 ? 20 * Math.log10(rms) : -120;
+      const dbPeak = peak > 1e-6 ? 20 * Math.log10(peak) : -120;
+      return { rms, peak, dbRms, dbPeak, clip: peak >= 0.999 };
+    };
+    return { L: read(this.analyserL, this._bufL), R: read(this.analyserR, this._bufR) };
+  }
+}

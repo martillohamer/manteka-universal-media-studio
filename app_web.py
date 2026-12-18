@@ -16,6 +16,46 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import uvicorn
 
+# --- KIRI_PROGRESS_COOKIES_V1 ---
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+PROGRESS_RE = re.compile(r"\[download\]\s+(\d{1,3}(?:\.\d+)?)%[^\n]*?(?:ETA\s+([0-9:]+))?")
+SPOTDL_PCT_RE = re.compile(r"(\d{1,3}(?:\.\d+)?)%")
+
+def resolve_cookies_file() -> Path | None:
+    env_path = os.environ.get("KIRI_COOKIES_FILE") or os.environ.get("COOKIES_FILE")
+    candidates = [
+        Path(env_path) if env_path else None,
+        Path("/app/data/cookies.txt"),
+        Path("data/cookies.txt"),
+    ]
+    for c in candidates:
+        if c and c.is_file() and c.stat().st_size > 0:
+            return c
+    return None
+
+def clean_console_line(line: str) -> str:
+    cleaned = ANSI_RE.sub("", line.replace("\r", "\n"))
+    parts = [p.strip() for p in cleaned.splitlines() if p.strip()]
+    joined = " | ".join(parts)
+    if re.fullmatch(r"\d{1,2}", joined):
+        return ""
+    return joined
+
+def parse_progress_from_line(line: str, prev_pct: float = 0.0) -> tuple[float, str | None]:
+    m = PROGRESS_RE.search(line)
+    if m:
+        pct = min(100.0, max(prev_pct, float(m.group(1))))
+        eta = m.group(2)
+        return pct, eta
+    if "spotdl" in line.lower() or "downloaded" in line.lower():
+        m2 = SPOTDL_PCT_RE.search(line)
+        if m2:
+            pct = min(100.0, max(prev_pct, float(m2.group(1))))
+            return pct, None
+    return prev_pct, None
+# --- END KIRI_PROGRESS_COOKIES_V1 ---
+
+
 BASE_DIR = Path(__file__).resolve().parent
 DOWNLOAD_DIR = (BASE_DIR / "downloads").resolve()
 STUDY_DIR = (DOWNLOAD_DIR / "Estudio").resolve()
@@ -702,7 +742,7 @@ def run_download_job(job_id: str, url_list: list[str], mode: str, loudness: str,
             else:
                 if mode in ("mp3", "study"):
                     cmd = [
-                        "yt-dlp", "-x", "--audio-format", "mp3",
+                        "yt-dlp", *(["--cookies", str(cf)] if (cf := resolve_cookies_file()) else []), "-x", "--audio-format", "mp3",
                         "--audio-quality", "0",
                         "--embed-thumbnail", "--add-metadata",
                         "--js-runtimes", "deno",
@@ -712,7 +752,7 @@ def run_download_job(job_id: str, url_list: list[str], mode: str, loudness: str,
                     ]
                 elif mode == "wav":
                     cmd = [
-                        "yt-dlp", "-x", "--audio-format", "wav",
+                        "yt-dlp", *(["--cookies", str(cf)] if (cf := resolve_cookies_file()) else []), "-x", "--audio-format", "wav",
                         "--add-metadata",
                         "--js-runtimes", "deno",
                         "--download-archive", str(ARCHIVE_FILE),
@@ -721,7 +761,7 @@ def run_download_job(job_id: str, url_list: list[str], mode: str, loudness: str,
                     ]
                 else:
                     cmd = [
-                        "yt-dlp", "-f", "bv*+ba/b",
+                        "yt-dlp", *(["--cookies", str(cf)] if (cf := resolve_cookies_file()) else []), "-f", "bv*+ba/b",
                         "--merge-output-format", "mp4",
                         "--js-runtimes", "deno",
                         "--download-archive", str(ARCHIVE_FILE),
@@ -1201,8 +1241,12 @@ def clear_archive():
 
 @app.post("/api/open-folder")
 def open_folder():
-    os.startfile(str(DOWNLOAD_DIR))
-    return {"ok": True}
+    return {
+        "ok": True,
+        "container_path": str(DOWNLOAD_DIR),
+        "wsl_path": "~/src/manteka-universal-media-studio/downloads",
+        "windows_unc": r"\\wsl.localhost\Ubuntu\home\danny\src\manteka-universal-media-studio\downloads",
+    }
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -1852,7 +1896,23 @@ async function clearArchive() {
 }
 
 async function openFolder() {
-  await fetch('/api/open-folder', {method: 'POST'});
+  const fallbackUnc = "\\\\wsl.localhost\\Ubuntu\\home\\danny\\src\\manteka-universal-media-studio\\downloads";
+  let info = { container_path: "/app/downloads", wsl_path: "~/src/manteka-universal-media-studio/downloads", windows_unc: fallbackUnc };
+  try {
+    const r = await fetch('/api/open-folder', {method: 'POST'});
+    if (r.ok) info = await r.json();
+  } catch {}
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(info.windows_unc || info.wsl_path || info.container_path);
+    }
+  } catch {}
+  const msg = `Carpeta downloads: ${info.windows_unc || info.container_path} (copiada al portapapeles).`;
+  const st = document.getElementById("status");
+  if (st) st.textContent = msg;
+  if (typeof logLine === "function") logLine(msg);
+  const lib = document.getElementById("library");
+  if (lib) lib.scrollIntoView({ behavior: "smooth" });
 }
 
 function escapeAttr(str) {
@@ -1977,5 +2037,28 @@ loadArchiveInfo(false);
 </body>
 </html>"""
 
+
+# --- KIRI_STUDIO_SUITE_V1 ---
+from fastapi import File, Form, UploadFile
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+STUDIO_DIR = STATIC_DIR / "studio"
+if STATIC_DIR.is_dir():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+@app.get("/studio", response_class=HTMLResponse)
+def studio_page():
+    f = STUDIO_DIR / "index.html"
+    return HTMLResponse(f.read_text(encoding="utf-8")) if f.is_file() else HTMLResponse("No studio", status_code=404)
+
+@app.post("/api/studio/upload-take")
+async def upload_studio_take(file: UploadFile = File(...), subdir: str = Form("Estudio/Cabina")):
+    base = Path("/app/downloads/Estudio") if Path("/app/downloads").exists() else Path("downloads/Estudio")
+    sub = sanitize_subtag(subdir.replace("Estudio/", "")) if subdir else "Cabina"
+    target = base / (sub or "Cabina")
+    target.mkdir(parents=True, exist_ok=True)
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(file.filename or "toma.webm").name)
+    (target / name).write_bytes(await file.read())
+    return {"ok": True, "saved": name}
+# --- END KIRI_STUDIO_SUITE_V1 ---
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=8090)

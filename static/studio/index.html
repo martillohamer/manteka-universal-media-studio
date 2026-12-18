@@ -1,0 +1,87 @@
+<!doctype html><html lang="es"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>KIRI Studio</title><link rel="stylesheet" href="/static/studio/studio.css"/></head><body>
+<div class="topbar"><div><h1>KIRI Studio</h1><div class="mono">Winamp · Mesa DJ · Cabina</div></div>
+<div class="row"><a href="/"><button>← Descargas</button></a><button id="btn-refresh" class="primary">Actualizar</button></div></div>
+<div class="grid">
+  <section class="card"><h2>Winamp</h2><canvas id="winamp-canvas"></canvas>
+    <audio id="winamp-audio" controls style="width:100%;margin:8px 0;"></audio>
+    <div class="row"><button id="wa-prev">⏮</button><button id="wa-toggle" class="primary">▶/⏸</button><button id="wa-next">⏭</button><span id="wa-status" class="mono">Sin pista</span></div>
+    <div id="wa-playlist" class="playlist"></div></section>
+  <section class="card"><h2>Mesa DJ</h2><div class="row">
+    <select id="dj-profile"><option value="club">Club</option><option value="broadcast">Broadcast</option><option value="vinyl">Vinyl Warm</option></select>
+    <input id="dj-xfade" type="range" min="0" max="1" step="0.01" value="0.5"/></div>
+    <div class="decks">
+      <div class="deck"><h3>Deck A</h3><select id="deck-a-track" style="width:100%;margin-bottom:6px;"></select>
+        <div class="row"><button id="deck-a-play">Play</button><input id="deck-a-rate" type="number" step="0.02" value="1.0" style="width:68px;"/></div></div>
+      <div class="deck"><h3>Deck B</h3><select id="deck-b-track" style="width:100%;margin-bottom:6px;"></select>
+        <div class="row"><button id="deck-b-play">Play</button><input id="deck-b-rate" type="number" step="0.02" value="1.0" style="width:68px;"/></div></div>
+    </div></section>
+  <section class="card"><h2>Cabina</h2><div class="row">
+    <button id="booth-rec" class="primary">● Grabar</button><button id="booth-stop">■ Guardar</button>
+    <label class="mono"><input id="booth-mix" type="checkbox" checked/> Mezcla DJ</label></div>
+    <div id="booth-status" class="mono">Lista</div>
+    <canvas id="booth-meters" width="220" height="22" class="mono" aria-label="Medidores L/R"></canvas></section>
+</div>
+<script type="module">
+import { WinampPlayer } from "/static/studio/winamp.js";
+import { DjMixer } from "/static/studio/dj-decks.js";
+import { RecordingBooth } from "/static/studio/booth.js";
+const winamp = new WinampPlayer({ audioEl: document.getElementById("winamp-audio"), canvasEl: document.getElementById("winamp-canvas"), listEl: document.getElementById("wa-playlist"), statusEl: document.getElementById("wa-status") });
+const mixer = new DjMixer();
+const booth = new RecordingBooth({ statusEl: document.getElementById("booth-status"), onSaved: loadLibrary });
+async function loadLibrary() {
+  const r = await fetch("/api/library"); if (!r.ok) return; const d = await r.json();
+  const files = (d.files || d || []).filter(f => /\.(mp3|wav|ogg|m4a|flac|webm)$/i.test(f.rel_path || f.name || f))
+    .map(f => { const rel = f.rel_path || f.name || f; const url = f.url ? encodeURI(f.url) : `/files/${encodeURIComponent(rel)}`; return { name: f.name || rel, url }; });
+  winamp.setTracks(files);
+  for (const id of ["deck-a-track", "deck-b-track"]) {
+    const sel = document.getElementById(id); sel.innerHTML = files.map((t, i) => `<option value="${i}">${t.name}</option>`).join("");
+  }
+}
+document.getElementById("btn-refresh").onclick = loadLibrary;
+document.getElementById("wa-toggle").onclick = () => winamp.toggle();
+document.getElementById("wa-next").onclick = () => winamp.next();
+document.getElementById("wa-prev").onclick = () => winamp.prev();
+document.getElementById("dj-profile").onchange = e => mixer.applyProfile(e.target.value);
+document.getElementById("dj-xfade").oninput = e => mixer.setCrossfader(e.target.value);
+document.getElementById("deck-a-track").onchange = e => { const t = winamp.tracks[+e.target.value]; if (t) mixer.loadDeck("A", t.url); };
+document.getElementById("deck-b-track").onchange = e => { const t = winamp.tracks[+e.target.value]; if (t) mixer.loadDeck("B", t.url); };
+document.getElementById("deck-a-play").onclick = () => mixer.toggleDeck("A");
+document.getElementById("deck-b-play").onclick = () => mixer.toggleDeck("B");
+document.getElementById("deck-a-rate").oninput = e => mixer.setRate("A", e.target.value);
+document.getElementById("deck-b-rate").oninput = e => mixer.setRate("B", e.target.value);
+document.getElementById("booth-rec").onclick = () => booth.start(document.getElementById("booth-mix").checked ? mixer.destStream : null);
+document.getElementById("booth-stop").onclick = () => booth.stop();
+
+const meterCanvas = document.getElementById("booth-meters");
+const meterCtx = meterCanvas?.getContext("2d");
+let holdL = 0, holdR = 0, holdUntil = 0, clipUntil = 0;
+const dbToNorm = (db) => Math.max(0, Math.min(1, (db + 60) / 60));
+function drawMeters(now) {
+  if (meterCtx && typeof mixer.getLevels === "function") {
+    const { L, R } = mixer.getLevels();
+    const nL = dbToNorm(L.dbRms), nR = dbToNorm(R.dbRms);
+    if (nL >= holdL || nR >= holdR || now > holdUntil) {
+      holdL = Math.max(nL, holdL * 0.92);
+      holdR = Math.max(nR, holdR * 0.92);
+      if (nL >= holdL || nR >= holdR) holdUntil = now + 800;
+    }
+    if (L.clip || R.clip) clipUntil = now + 1500;
+    const w = meterCanvas.width, h = meterCanvas.height, barH = 7, meterW = w - 16;
+    meterCtx.clearRect(0, 0, w, h);
+    const bar = (y, v, hold) => {
+      meterCtx.fillStyle = "#1e293b"; meterCtx.fillRect(0, y, meterW, barH);
+      meterCtx.fillStyle = v > 0.9 ? "#ef4444" : v > 0.75 ? "#f59e0b" : "#22c55e";
+      meterCtx.fillRect(0, y, meterW * v, barH);
+      meterCtx.fillStyle = "#e2e8f0"; meterCtx.fillRect(meterW * hold - 2, y, 2, barH);
+    };
+    bar(2, nL, holdL); bar(13, nR, holdR);
+    meterCtx.fillStyle = now < clipUntil ? "#ef4444" : "#334155";
+    meterCtx.fillRect(w - 12, 2, 12, h - 4);
+  }
+  requestAnimationFrame(drawMeters);
+}
+requestAnimationFrame(drawMeters);
+
+loadLibrary();
+</script></body></html>
