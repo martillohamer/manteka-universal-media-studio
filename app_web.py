@@ -2051,14 +2051,30 @@ def studio_page():
     return HTMLResponse(f.read_text(encoding="utf-8")) if f.is_file() else HTMLResponse("No studio", status_code=404)
 
 @app.post("/api/studio/upload-take")
-async def upload_studio_take(file: UploadFile = File(...), subdir: str = Form("Estudio/Cabina")):
+async def upload_studio_take(file: UploadFile = File(...), subdir: str = Form("Estudio/Cabina"), normalize: bool = Form(False)):
     base = Path("/app/downloads/Estudio") if Path("/app/downloads").exists() else Path("downloads/Estudio")
     sub = sanitize_subtag(subdir.replace("Estudio/", "")) if subdir else "Cabina"
     target = base / (sub or "Cabina")
     target.mkdir(parents=True, exist_ok=True)
     name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(file.filename or "toma.webm").name)
-    (target / name).write_bytes(await file.read())
-    return {"ok": True, "saved": name}
+    out_file = target / name
+    out_file.write_bytes(await file.read())
+    normalized = False
+    if normalize and shutil.which("ffmpeg"):
+        tmp_out = out_file.with_name(f"{out_file.stem}.norm{out_file.suffix}")
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(out_file),
+            "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
+            str(tmp_out),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if res.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size > 0:
+            tmp_out.replace(out_file)
+            normalized = True
+        else:
+            tmp_out.unlink(missing_ok=True)
+    return {"ok": True, "saved": name, "normalized": normalized}
 # --- END KIRI_STUDIO_SUITE_V1 ---
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=8090)

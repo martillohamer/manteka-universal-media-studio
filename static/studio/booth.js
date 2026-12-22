@@ -18,6 +18,8 @@ export class RecordingBooth {
     const blob = new Blob(this.chunks, { type: "audio/webm" });
     const form = new FormData();
     const name = `toma_${new Date().toISOString().replace(/[:.]/g, "-")}.webm`;
+    const normEl = document.getElementById("booth-norm");
+    if (normEl) form.append("normalize", normEl.checked ? "true" : "false");
     form.append("file", blob, name); form.append("subdir", "Estudio/Cabina");
     const res = await fetch("/api/studio/upload-take", { method: "POST", body: form });
     this.statusEl.textContent = res.ok ? `Guardada: ${name}` : `Error (${res.status})`;
