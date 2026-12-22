@@ -148,3 +148,98 @@ body.skin-pcdj #midi-status {
   border-radius: 4px;
   padding: 2px 7px;
 }
+
+/* Martillo Sound floating window, DnD targets & balanced studio grid */
+body.skin-pcdj .studio-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  margin: 10px 0 12px;
+}
+body.skin-pcdj .studio-grid,
+body.skin-pcdj .grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+@media (max-width: 1180px) {
+  body.skin-pcdj .studio-grid,
+  body.skin-pcdj .grid { grid-template-columns: 1fr; }
+}
+body.skin-pcdj .deck.drop-target,
+body.skin-pcdj .pcdj-recordcase.drop-target {
+  outline: 2px dashed var(--pcdj-accent-2);
+  box-shadow: 0 0 0 3px rgba(0, 209, 255, 0.22), inset 0 0 18px rgba(0, 209, 255, 0.16);
+}
+body.skin-pcdj .ms-track-row,
+body.skin-pcdj .pcdj-recordcase tr[draggable="true"] {
+  cursor: grab;
+}
+body.skin-pcdj .ms-track-row:active,
+body.skin-pcdj .pcdj-recordcase tr[draggable="true"]:active {
+  cursor: grabbing;
+}
+body.skin-pcdj .pcdj-recordcase-full {
+  grid-column: 1 / -1;
+  margin-top: 14px;
+}
+body.skin-pcdj .ms-docked-placeholder {
+  min-height: 120px;
+  border: 1px dashed rgba(142, 183, 217, 0.45);
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #b7cde0;
+  font-size: 0.9rem;
+}
+body.skin-pcdj .ms-floating {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  width: min(460px, calc(100vw - 32px));
+  z-index: 9990;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.78);
+}
+body.skin-pcdj .ms-drag-handle {
+  cursor: move;
+  user-select: none;
+}
+
+/* Recordcase stacked directly under Mesa DJ */
+body.skin-pcdj .studio-dj-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+body.skin-pcdj .pcdj-recordcase-under-dj {
+  grid-column: auto;
+  margin-top: 0;
+  width: 100%;
+  background:
+    repeating-linear-gradient(
+      90deg,
+      rgba(255, 255, 255, 0.025) 0px,
+      rgba(255, 255, 255, 0.025) 2px,
+      transparent 2px,
+      transparent 6px
+    ),
+    linear-gradient(180deg, var(--pcdj-metal-top) 0%, var(--pcdj-metal-mid) 58%, var(--pcdj-metal-dark) 100%);
+  border: 1px solid var(--pcdj-border);
+}
+body.skin-pcdj .pcdj-recordcase-under-dj table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+/* Stack Martillo Sound directly above Cabina */
+body.skin-pcdj .studio-side-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}

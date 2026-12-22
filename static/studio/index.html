@@ -1,28 +1,28 @@
 <!doctype html><html lang="es"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1.0"/>
 <title>KIRI Studio</title><link rel="stylesheet" href="/static/studio/studio.css"/>  <link rel="stylesheet" href="/static/studio/skin-pcdj.css">
 </head><body>
-<div class="topbar"><div><h1>KIRI Studio</h1><div class="mono">Winamp · Mesa DJ · Cabina</div><section class="card pcdj-recordcase"><div class="row" style="padding:8px;justify-content:space-between;"><strong>Recordcase</strong><input id="rc-filter" type="search" placeholder="Filtrar pistas..." style="max-width:260px;"/></div><table><thead><tr><th>#</th><th>Archivo</th><th>Cargar</th></tr></thead><tbody id="recordcase-body"></tbody></table></section></div>
+<div class="topbar"><div><h1>KIRI Studio</h1><div class="mono">Winamp · Mesa DJ · Cabina</div></div>
 <div class="row"><a href="/"><button>← Descargas</button></a><button id="btn-refresh" class="primary">Actualizar</button><button id="btn-midi">MIDI</button><button id="btn-midi-learn-xf">Learn XF</button><button id="btn-midi-learn-a">Learn A</button><button id="btn-midi-learn-b">Learn B</button><button id="btn-midi-learn-rate-a">Learn Rate A</button><button id="btn-midi-learn-rate-b">Learn Rate B</button><button id="btn-midi-reset">Reset MIDI</button><button id="btn-midi-map-toggle" title="Mostrar/ocultar mapa MIDI">Mapa MIDI</button><span id="midi-status" class="mono">MIDI: off</span><button id="btn-skin-toggle" title="Cambiar piel Clásico / PCDJ">Piel: Clásico</button></div></div></div>
 
 <div id="midi-map-bar" class="panel" style="display:none;margin:6px 0 10px;padding:8px 12px;"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;"><span class="mono" style="opacity:.85;">Mapa MIDI (localStorage)</span><button id="btn-midi-map-hide" style="padding:2px 8px;">Ocultar</button></div><pre id="midi-map-view" class="mono" style="margin:0;max-height:110px;overflow:auto;"></pre></div><div class="grid">
-  <section class="card"><h2>Winamp</h2><canvas id="winamp-canvas"></canvas>
-    <audio id="winamp-audio" controls style="width:100%;margin:8px 0;"></audio>
-    <div class="row"><button id="wa-prev">⏮</button><button id="wa-toggle" class="primary">▶/⏸</button><button id="wa-next">⏭</button><span id="wa-status" class="mono">Sin pista</span></div>
-    <div id="wa-playlist" class="playlist"><div class="pcdj-faders"><div style="text-align:center;"><div class="mono">A</div><input id="vol-a" class="pcdj-vslider" type="range" min="0" max="1.25" step="0.01" value="1"/></div><div class="mono" style="text-align:center;">MASTER<br/>L / R</div><div style="text-align:center;"><div class="mono">B</div><input id="vol-b" class="pcdj-vslider" type="range" min="0" max="1.25" step="0.01" value="1"/></div></div></div></section>
-  <section class="card"><h2>Mesa DJ</h2><div class="row">
+  
+  <div class="studio-dj-stack"><section class="card"><h2>Mesa DJ</h2><div class="row">
     <select id="dj-profile"><option value="club">Club</option><option value="broadcast">Broadcast</option><option value="vinyl">Vinyl Warm</option></select>
     <input id="dj-xfade" type="range" min="0" max="1" step="0.01" value="0.5"/></div>
     <div class="decks">
-      <div class="deck"><h3>Deck A</h3><div id="lcd-a" class="pcdj-lcd"><div class="pcdj-lcd-time">00:00.00</div><div class="mono">PITCH 1.00x</div></div><select id="deck-a-track" style="width:100%;margin-bottom:6px;"></select>
+      <div class="deck" data-drop-deck="A"><h3>Deck A</h3><div id="lcd-a" class="pcdj-lcd"><div class="pcdj-lcd-time">00:00.00</div><div class="mono">PITCH 1.00x</div></div><select id="deck-a-track" style="width:100%;margin-bottom:6px;"></select>
         <div class="row"><button id="deck-a-cue" class="pcdj-cue">CUE</button><button id="deck-a-play">Play</button><input id="deck-a-rate" type="number" step="0.02" value="1.0" style="width:68px;"/></div></div>
-      <div class="deck"><h3>Deck B</h3><div id="lcd-b" class="pcdj-lcd"><div class="pcdj-lcd-time">00:00.00</div><div class="mono">PITCH 1.00x</div></div><select id="deck-b-track" style="width:100%;margin-bottom:6px;"></select>
+      <div class="deck" data-drop-deck="B"><h3>Deck B</h3><div id="lcd-b" class="pcdj-lcd"><div class="pcdj-lcd-time">00:00.00</div><div class="mono">PITCH 1.00x</div></div><select id="deck-b-track" style="width:100%;margin-bottom:6px;"></select>
         <div class="row"><button id="deck-b-cue" class="pcdj-cue">CUE</button><button id="deck-b-play">Play</button><input id="deck-b-rate" type="number" step="0.02" value="1.0" style="width:68px;"/></div></div>
-    </div></section>
-  <section class="card"><h2>Cabina</h2><div class="row">
+    </div></section><section class="card pcdj-recordcase pcdj-recordcase-under-dj"><div class="row" style="padding:8px;justify-content:space-between;"><strong>Recordcase</strong><input id="rc-filter" type="search" placeholder="Filtrar pistas..." style="max-width:240px;"/><div class="row" style="gap:6px;flex-wrap:wrap;"><button id="rc-reload" type="button">Recargar galería</button><button id="rc-pick-dir" type="button">Carpeta externa</button><span id="rc-count" class="mono">0 pistas</span></div></div><table><thead><tr><th>#</th><th>Archivo</th><th>Cargar</th></tr></thead><tbody id="recordcase-body"></tbody></table></section></div>
+  <div class="studio-side-stack"><section class="card"><div class="row" style="justify-content:space-between;align-items:center;"><h2 class="ms-drag-handle" style="margin:0;">Reproductor Martillo Sound</h2></div><div class="row" style="flex-wrap:wrap;gap:6px;margin-bottom:8px;"><button id="ms-popout" type="button">Extraer</button><button id="ms-pick-files" type="button">Añadir pistas</button><button id="ms-pick-dir" type="button">Carpeta</button><input id="ms-file-input" type="file" accept="audio/*,.mp3,.wav,.ogg,.m4a,.flac,.webm" multiple hidden/><input id="ms-dir-input" type="file" webkitdirectory directory multiple hidden/></div><canvas id="winamp-canvas"></canvas>
+    <audio id="winamp-audio" controls style="width:100%;margin:8px 0;"></audio>
+    <div class="row"><button id="wa-prev">⏮</button><button id="wa-toggle" class="primary">▶/⏸</button><button id="wa-next">⏭</button><span id="wa-status" class="mono">Sin pista</span></div>
+    <div id="wa-playlist" class="playlist"><div class="pcdj-faders"><div style="text-align:center;"><div class="mono">A</div><input id="vol-a" class="pcdj-vslider" type="range" min="0" max="1.25" step="0.01" value="1"/></div><div class="mono" style="text-align:center;">MASTER<br/>L / R</div><div style="text-align:center;"><div class="mono">B</div><input id="vol-b" class="pcdj-vslider" type="range" min="0" max="1.25" step="0.01" value="1"/></div></div></div></section><section class="card"><h2>Cabina</h2><div class="row">
     <button id="booth-rec" class="primary">● Grabar</button><button id="booth-stop">■ Guardar</button>
     <label class="mono"><input id="booth-mix" type="checkbox" checked/> Mezcla DJ</label><label style="margin-left:8px;"><input type="checkbox" id="booth-norm"/> Normalizar (loudnorm)</label></div>
     <div id="booth-status" class="mono">Lista</div>
-    <canvas id="booth-meters" width="220" height="22" class="mono" aria-label="Medidores L/R"></canvas></section>
+    <canvas id="booth-meters" width="220" height="22" class="mono" aria-label="Medidores L/R"></canvas></section></div>
 </div>
 <script type="module">
 import { WinampPlayer } from "/static/studio/winamp.js";
@@ -36,7 +36,7 @@ async function loadLibrary() {
   const r = await fetch("/api/library"); if (!r.ok) return; const d = await r.json();
   const files = (d.files || d || []).filter(f => /\.(mp3|wav|ogg|m4a|flac|webm)$/i.test(f.rel_path || f.name || f))
     .map(f => { const rel = f.rel_path || f.name || f; const url = f.url ? encodeURI(f.url) : `/files/${encodeURIComponent(rel)}`; return { name: f.name || rel, url }; });
-  winamp.setTracks(files);
+  winamp.setTracks(files); const _rcCnt = document.getElementById("rc-count"); if (_rcCnt) _rcCnt.textContent = `${files.length} pistas`;
   for (const id of ["deck-a-track", "deck-b-track"]) {
     const sel = document.getElementById(id); sel.innerHTML = files.map((t, i) => `<option value="${i}">${t.name}</option>`).join("");
   }
@@ -160,4 +160,228 @@ setInterval(() => {
   }
 }, 120);
 loadLibrary();
-</script></body></html>
+</script><script>
+(() => {
+  const assignTrackToDeck = (deck, idx) => {
+    const track = (winamp.tracks || [])[idx];
+    if (!track) return;
+    const sel = document.getElementById(deck === "A" ? "deck-a-track" : "deck-b-track");
+    if (sel) {
+      if (!sel.options[idx]) {
+        sel.innerHTML = (winamp.tracks || []).map((t, i) => `<option value="${i}">${t.name}</option>`).join("");
+      }
+      sel.value = String(idx);
+    }
+    mixer.loadDeck(deck, track.url);
+  };
+
+  const ingestLocalFiles = (fileList) => {
+    const files = Array.from(fileList || []).filter(f => /\.(mp3|wav|ogg|m4a|flac|webm)$/i.test(f.name) || f.type.startsWith("audio/"));
+    if (!files.length) return;
+    const existing = Array.isArray(winamp.tracks) ? [...winamp.tracks] : [];
+    const startIdx = existing.length;
+    for (const f of files) {
+      existing.push({ name: f.webkitRelativePath || f.name, url: URL.createObjectURL(f) });
+    }
+    winamp.setTracks(existing);
+    for (const id of ["deck-a-track", "deck-b-track"]) {
+      const sel = document.getElementById(id);
+      if (sel) sel.innerHTML = existing.map((t, i) => `<option value="${i}">${t.name}</option>`).join("");
+    }
+    if (typeof renderRecordcase === "function") {
+      renderRecordcase(document.getElementById("rc-filter")?.value || "");
+    }
+    const cnt = document.getElementById("rc-count");
+    if (cnt) cnt.textContent = `${existing.length} pistas`;
+    assignTrackToDeck("A", startIdx);
+  };
+
+  const bindFilePickers = () => {
+    const fInp = document.getElementById("ms-file-input");
+    const dInp = document.getElementById("ms-dir-input");
+    document.getElementById("ms-pick-files")?.addEventListener("click", () => fInp?.click());
+    document.getElementById("ms-pick-dir")?.addEventListener("click", () => dInp?.click());
+    document.getElementById("rc-pick-dir")?.addEventListener("click", () => dInp?.click());
+    document.getElementById("rc-reload")?.addEventListener("click", () => loadLibrary());
+    fInp?.addEventListener("change", e => ingestLocalFiles(e.target.files));
+    dInp?.addEventListener("change", e => ingestLocalFiles(e.target.files));
+  };
+
+  const bindDragAndDrop = () => {
+    document.querySelectorAll("[data-drop-deck]").forEach(el => {
+      const deck = el.dataset.dropDeck;
+      el.addEventListener("dragover", e => { e.preventDefault(); el.classList.add("drop-target"); });
+      el.addEventListener("dragleave", () => el.classList.remove("drop-target"));
+      el.addEventListener("drop", e => {
+        e.preventDefault();
+        el.classList.remove("drop-target");
+        const idx = Number(e.dataTransfer?.getData("text/plain"));
+        if (Number.isInteger(idx) && idx >= 0) assignTrackToDeck(deck, idx);
+      });
+    });
+
+    const enhanceRows = () => {
+      document.querySelectorAll("#recordcase-body tr").forEach(tr => {
+        const btn = tr.querySelector("button[data-idx]");
+        if (!btn) return;
+        const idx = btn.dataset.idx;
+        tr.draggable = true;
+        tr.addEventListener("dragstart", e => e.dataTransfer?.setData("text/plain", idx));
+        tr.addEventListener("dblclick", () => assignTrackToDeck("A", +idx));
+      });
+      document.querySelectorAll("#wa-playlist .playlist-item, #wa-playlist > div").forEach((item, i) => {
+        item.classList.add("ms-track-row");
+        item.draggable = true;
+        item.addEventListener("dragstart", e => e.dataTransfer?.setData("text/plain", String(i)));
+        item.addEventListener("dblclick", () => assignTrackToDeck("A", i));
+      });
+      const cnt = document.getElementById("rc-count");
+      if (cnt) cnt.textContent = `${(winamp.tracks || []).length} pistas`;
+    };
+
+    const origRender = window.renderRecordcase;
+    if (typeof origRender === "function") {
+      window.renderRecordcase = (...args) => { origRender(...args); enhanceRows(); };
+    }
+    setTimeout(enhanceRows, 400);
+  };
+
+  const bindPopout = () => {
+    const popBtn = document.getElementById("ms-popout");
+    const playerCard = popBtn?.closest(".card");
+    if (!popBtn || !playerCard) return;
+    let placeholder = null;
+    let floating = false;
+
+    popBtn.onclick = () => {
+      floating = !floating;
+      if (floating) {
+        placeholder = document.createElement("div");
+        placeholder.className = "ms-docked-placeholder";
+        placeholder.textContent = "Martillo Sound desacoplado";
+        playerCard.parentNode.insertBefore(placeholder, playerCard);
+        playerCard.classList.add("ms-floating");
+        popBtn.textContent = "Acoplar";
+      } else {
+        playerCard.classList.remove("ms-floating");
+        playerCard.style.left = "";
+        playerCard.style.top = "";
+        playerCard.style.right = "";
+        playerCard.style.bottom = "";
+        placeholder?.remove();
+        placeholder = null;
+        popBtn.textContent = "Extraer";
+      }
+    };
+
+    const handle = playerCard.querySelector(".ms-drag-handle");
+    let dragOffset = null;
+    handle?.addEventListener("mousedown", e => {
+      if (!floating || e.target.closest("button")) return;
+      const rect = playerCard.getBoundingClientRect();
+      dragOffset = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+      playerCard.style.right = "auto";
+      playerCard.style.bottom = "auto";
+      playerCard.style.left = `${rect.left}px`;
+      playerCard.style.top = `${rect.top}px`;
+    });
+    window.addEventListener("mousemove", e => {
+      if (!dragOffset) return;
+      playerCard.style.left = `${e.clientX - dragOffset.x}px`;
+      playerCard.style.top = `${e.clientY - dragOffset.y}px`;
+    });
+    window.addEventListener("mouseup", () => { dragOffset = null; });
+  };
+
+  window.MartilloSoundUI = { assignTrackToDeck, ingestLocalFiles };
+  bindFilePickers();
+  bindDragAndDrop();
+  bindPopout();
+})();
+</script>
+<script>
+(() => {
+  // MS_DND_V2: delegación robusta para arrastrar desde Martillo Sound o Recordcase a Deck A/B
+  let draggedTrackIdx = null;
+
+  const loadIntoDeck = (deck, idx) => {
+    const tracks = window.winamp?.tracks || [];
+    const track = tracks[idx];
+    if (!track || !window.mixer) return;
+    const sel = document.getElementById(deck === "A" ? "deck-a-track" : "deck-b-track");
+    if (sel) {
+      if (sel.options.length !== tracks.length) {
+        sel.innerHTML = tracks.map((t, i) => `<option value="${i}">${t.name}</option>`).join("");
+      }
+      sel.value = String(idx);
+    }
+    const d = mixer.decks?.[deck];
+    if (d?.audio) {
+      d.audio.pause();
+      d.audio.currentTime = 0;
+    }
+    mixer.loadDeck(deck, track.url);
+    const badge = document.getElementById(deck === "A" ? "lcd-a" : "lcd-b");
+    if (badge) badge.title = track.name;
+  };
+
+  document.addEventListener("dragstart", (e) => {
+    if (e.target.closest("button, input, select")) return;
+    const tr = e.target.closest("#recordcase-body tr");
+    if (tr) {
+      const btn = tr.querySelector("button[data-idx]");
+      if (btn) {
+        draggedTrackIdx = Number(btn.dataset.idx);
+        e.dataTransfer?.setData("text/plain", String(draggedTrackIdx));
+        e.dataTransfer.effectAllowed = "copyMove";
+      }
+      return;
+    }
+    const item = e.target.closest("#wa-playlist > div, #wa-playlist .playlist-item");
+    if (item && item.parentElement) {
+      const idx = Array.from(item.parentElement.children).indexOf(item);
+      if (idx >= 0) {
+        draggedTrackIdx = idx;
+        e.dataTransfer?.setData("text/plain", String(draggedTrackIdx));
+        e.dataTransfer.effectAllowed = "copyMove";
+      }
+    }
+  });
+
+  const markDraggables = () => {
+    document.querySelectorAll("#recordcase-body tr").forEach(tr => { tr.draggable = true; });
+    document.querySelectorAll("#wa-playlist > div, #wa-playlist .playlist-item").forEach(el => {
+      el.draggable = true;
+      el.classList.add("ms-track-row");
+    });
+  };
+
+  document.querySelectorAll("[data-drop-deck]").forEach(deckEl => {
+    const deck = deckEl.dataset.dropDeck;
+    deckEl.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+      deckEl.classList.add("drop-target");
+    });
+    deckEl.addEventListener("dragleave", (e) => {
+      if (!deckEl.contains(e.relatedTarget)) deckEl.classList.remove("drop-target");
+    });
+    deckEl.addEventListener("drop", (e) => {
+      e.preventDefault();
+      deckEl.classList.remove("drop-target");
+      const raw = e.dataTransfer?.getData("text/plain");
+      const idx = raw !== "" && raw !== undefined ? Number(raw) : draggedTrackIdx;
+      if (Number.isInteger(idx) && idx >= 0) loadIntoDeck(deck, idx);
+      draggedTrackIdx = null;
+    });
+  });
+
+  const obs = new MutationObserver(markDraggables);
+  const rcBody = document.getElementById("recordcase-body");
+  const waList = document.getElementById("wa-playlist");
+  if (rcBody) obs.observe(rcBody, { childList: true, subtree: true });
+  if (waList) obs.observe(waList, { childList: true, subtree: true });
+  markDraggables();
+})();
+</script>
+</body></html>
