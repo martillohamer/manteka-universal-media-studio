@@ -2,8 +2,9 @@
 <title>KIRI Studio</title><link rel="stylesheet" href="/static/studio/studio.css"/>  <link rel="stylesheet" href="/static/studio/skin-pcdj.css">
 </head><body>
 <div class="topbar"><div><h1>KIRI Studio</h1><div class="mono">Winamp · Mesa DJ · Cabina</div></div>
-<div class="row"><a href="/"><button>← Descargas</button></a><button id="btn-refresh" class="primary">Actualizar</button><button id="btn-midi">MIDI</button><button id="btn-midi-learn-xf">Learn XF</button><button id="btn-midi-learn-a">Learn A</button><button id="btn-midi-learn-b">Learn B</button><button id="btn-midi-learn-rate-a">Learn Rate A</button><button id="btn-midi-learn-rate-b">Learn Rate B</button><button id="btn-midi-reset">Reset MIDI</button><span id="midi-status" class="mono">MIDI: off</span><button id="btn-skin-toggle" title="Cambiar piel Clásico / PCDJ">Piel: Clásico</button></div><pre id="midi-map-view" class="mono" style="margin:6px 0 0;max-height:90px;overflow:auto;"></pre></div></div>
-<div class="grid">
+<div class="row"><a href="/"><button>← Descargas</button></a><button id="btn-refresh" class="primary">Actualizar</button><button id="btn-midi">MIDI</button><button id="btn-midi-learn-xf">Learn XF</button><button id="btn-midi-learn-a">Learn A</button><button id="btn-midi-learn-b">Learn B</button><button id="btn-midi-learn-rate-a">Learn Rate A</button><button id="btn-midi-learn-rate-b">Learn Rate B</button><button id="btn-midi-reset">Reset MIDI</button><button id="btn-midi-map-toggle" title="Mostrar/ocultar mapa MIDI">Mapa MIDI</button><span id="midi-status" class="mono">MIDI: off</span><button id="btn-skin-toggle" title="Cambiar piel Clásico / PCDJ">Piel: Clásico</button></div></div></div>
+
+<div id="midi-map-bar" class="panel" style="display:none;margin:6px 0 10px;padding:8px 12px;"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;"><span class="mono" style="opacity:.85;">Mapa MIDI (localStorage)</span><button id="btn-midi-map-hide" style="padding:2px 8px;">Ocultar</button></div><pre id="midi-map-view" class="mono" style="margin:0;max-height:110px;overflow:auto;"></pre></div><div class="grid">
   <section class="card"><h2>Winamp</h2><canvas id="winamp-canvas"></canvas>
     <audio id="winamp-audio" controls style="width:100%;margin:8px 0;"></audio>
     <div class="row"><button id="wa-prev">⏮</button><button id="wa-toggle" class="primary">▶/⏸</button><button id="wa-next">⏭</button><span id="wa-status" class="mono">Sin pista</span></div>
@@ -38,6 +39,10 @@ async function loadLibrary() {
   winamp.setTracks(files);
   for (const id of ["deck-a-track", "deck-b-track"]) {
     const sel = document.getElementById(id); sel.innerHTML = files.map((t, i) => `<option value="${i}">${t.name}</option>`).join("");
+  }
+  if (files.length) {
+    mixer.loadDeck("A", files[0].url);
+    mixer.loadDeck("B", (files[1] || files[0]).url);
   }
 }
 document.getElementById("btn-refresh").onclick = loadLibrary;
