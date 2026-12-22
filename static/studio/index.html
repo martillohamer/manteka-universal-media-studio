@@ -1,7 +1,8 @@
 <!doctype html><html lang="es"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-<title>KIRI Studio</title><link rel="stylesheet" href="/static/studio/studio.css"/></head><body>
+<title>KIRI Studio</title><link rel="stylesheet" href="/static/studio/studio.css"/>  <link rel="stylesheet" href="/static/studio/skin-pcdj.css">
+</head><body>
 <div class="topbar"><div><h1>KIRI Studio</h1><div class="mono">Winamp · Mesa DJ · Cabina</div></div>
-<div class="row"><a href="/"><button>← Descargas</button></a><button id="btn-refresh" class="primary">Actualizar</button><button id="btn-midi">MIDI</button><button id="btn-midi-learn-xf">Learn XF</button><span id="midi-status" class="mono">MIDI: off</span></div></div>
+<div class="row"><a href="/"><button>← Descargas</button></a><button id="btn-refresh" class="primary">Actualizar</button><button id="btn-midi">MIDI</button><button id="btn-midi-learn-xf">Learn XF</button><span id="midi-status" class="mono">MIDI: off</span><button id="btn-skin-toggle" title="Cambiar piel Clásico / PCDJ">Piel: Clásico</button></div></div>
 <div class="grid">
   <section class="card"><h2>Winamp</h2><canvas id="winamp-canvas"></canvas>
     <audio id="winamp-audio" controls style="width:100%;margin:8px 0;"></audio>
@@ -91,5 +92,16 @@ const midiBridge = new NviiMidiBridge({
 });
 document.getElementById("btn-midi").onclick = () => midiBridge.init().catch(() => {});
 document.getElementById("btn-midi-learn-xf").onclick = () => midiBridge.armLearn("xfade");
+const SKIN_KEY = "kiri_studio_skin_v1";
+const applySkin = (skin) => {
+  const isPcdj = skin === "pcdj";
+  document.body.classList.toggle("skin-pcdj", isPcdj);
+  const b = document.getElementById("btn-skin-toggle");
+  if (b) b.textContent = isPcdj ? "Piel: PCDJ" : "Piel: Clásico";
+  try { localStorage.setItem(SKIN_KEY, isPcdj ? "pcdj" : "classic"); } catch {}
+};
+applySkin((() => { try { return localStorage.getItem(SKIN_KEY) || "classic"; } catch { return "classic"; } })());
+const skinBtn = document.getElementById("btn-skin-toggle");
+if (skinBtn) skinBtn.onclick = () => applySkin(document.body.classList.contains("skin-pcdj") ? "classic" : "pcdj");
 loadLibrary();
 </script></body></html>
