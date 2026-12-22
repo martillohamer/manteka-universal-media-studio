@@ -284,3 +284,39 @@ body.skin-pcdj .sections-menu.open .sections-menu-panel {
   flex-direction: column;
   gap: 6px;
 }
+
+/* SEPARATE_VIEWS_V1 */
+.view-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 8px;
+}
+.view-switcher .view-btn {
+  padding: 3px 8px;
+  font-size: 11px;
+  line-height: 1.2;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.view-switcher .view-btn[aria-pressed="true"] {
+  outline: 1px solid #e5a9b2;
+  filter: brightness(1.25);
+}
+body.view-winamp .studio-dj-stack,
+body.view-winamp .pcdj-recordcase-under-dj,
+body.view-winamp #cabina-section {
+  display: none !important;
+}
+body.view-dj .studio-side-stack,
+body.view-dj #cabina-section {
+  display: none !important;
+}
+body.view-cabina .studio-dj-stack,
+body.view-cabina .studio-side-stack,
+body.view-cabina .pcdj-recordcase-under-dj {
+  display: none !important;
+}
+body.view-cabina #cabina-section {
+  display: block !important;
+}

@@ -786,4 +786,115 @@ loadLibrary();
   }
 })();
 </script>
+<script>
+(() => {
+  // SEPARATE_VIEWS_V1: botones compactos de vista + vaciado real al iniciar
+  const findCardByHeading = (needle) => {
+    for (const el of document.querySelectorAll("section.card, .card, .panel")) {
+      const h = el.querySelector("h1, h2, h3");
+      if (h && h.textContent.toLowerCase().includes(needle)) return el;
+    }
+    return null;
+  };
+
+  const booth = findCardByHeading("cabina");
+  if (booth) booth.id = "cabina-section";
+
+  // Convertir enlaces/texto "Winamp · Mesa DJ · Cabina" en botones compactos
+  const navContainer = Array.from(document.querySelectorAll("header a, header span, header div, .topbar a, .topbar span, .topbar div"))
+    .find(el => el.children.length === 0 && /winamp/i.test(el.textContent) && /mesa dj/i.test(el.textContent));
+
+  const host = (navContainer && navContainer.parentElement) || document.querySelector("header .row, header, .topbar");
+  if (navContainer && navContainer.textContent.includes("·")) {
+    navContainer.style.display = "none";
+  }
+
+  const views = [
+    { id: "studio", label: "Studio" },
+    { id: "winamp", label: "Winamp" },
+    { id: "dj",     label: "Mesa DJ" },
+    { id: "cabina", label: "Cabina" },
+  ];
+
+  const applyView = (view) => {
+    document.body.classList.remove("view-studio", "view-winamp", "view-dj", "view-cabina");
+    if (view !== "studio") document.body.classList.add(`view-${view}`);
+    document.querySelectorAll(".view-switcher .view-btn").forEach(b => {
+      b.setAttribute("aria-pressed", String(b.dataset.view === view));
+    });
+    try { sessionStorage.setItem("kiri_studio_view", view); } catch (_) {}
+  };
+
+  if (host && !document.querySelector(".view-switcher")) {
+    const sw = document.createElement("div");
+    sw.className = "view-switcher";
+    sw.setAttribute("role", "group");
+    sw.setAttribute("aria-label", "Vistas del estudio");
+    for (const v of views) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "view-btn";
+      btn.dataset.view = v.id;
+      btn.textContent = v.label;
+      btn.setAttribute("aria-pressed", v.id === "studio" ? "true" : "false");
+      btn.addEventListener("click", () => applyView(v.id));
+      sw.appendChild(btn);
+    }
+    host.appendChild(sw);
+  }
+
+  const savedView = (() => {
+    try { return sessionStorage.getItem("kiri_studio_view") || "studio"; } catch (_) { return "studio"; }
+  })();
+  applyView(savedView);
+
+  // Bloquear autollenado inicial hasta que el usuario cargue algo o pulse Recargar galería
+  let allowGalleryLoad = false;
+  const origFetch = window.fetch.bind(window);
+  window.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : (input && input.url) || "";
+    if (!allowGalleryLoad && /\/(tracks|gallery|library|media|audio|files)(\?|$)/i.test(url)) {
+      return new Response(JSON.stringify({ tracks: [], items: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+    return origFetch(input, init);
+  };
+
+  document.addEventListener("click", (e) => {
+    const t = e.target;
+    if (!t) return;
+    if (t.matches("#ms-file-input, #ms-dir-input, [id*='reload'], [id*='gallery'], button")) {
+      const txt = (t.textContent || "").toLowerCase();
+      if (txt.includes("recargar galería") || txt.includes("añadir archivo") || txt.includes("añadir carpeta") || txt.includes("añadir url")) {
+        allowGalleryLoad = true;
+      }
+    }
+  }, true);
+
+  const purgeInitialTracks = () => {
+    if (allowGalleryLoad) return;
+    if (window.winamp) {
+      if (Array.isArray(window.winamp.tracks)) window.winamp.tracks = [];
+      if (Array.isArray(window.winamp.playlist)) window.winamp.playlist = [];
+    }
+    for (const id of ["deck-a-track", "deck-b-track", "ms-playlist", "ms-tracks"]) {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      if (el.tagName === "SELECT") el.innerHTML = "";
+      else if (el.children.length) el.innerHTML = "";
+    }
+    const cnt = document.getElementById("rc-count");
+    if (cnt) cnt.textContent = "0 pistas";
+  };
+
+  const obs = new MutationObserver(() => {
+    if (!allowGalleryLoad) purgeInitialTracks();
+  });
+  obs.observe(document.body, { childList: true, subtree: true });
+  setTimeout(() => obs.disconnect(), 4000);
+  purgeInitialTracks();
+})();
+</script>
 </body></html>
