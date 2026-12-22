@@ -320,3 +320,77 @@ body.view-cabina .pcdj-recordcase-under-dj {
 body.view-cabina #cabina-section {
   display: block !important;
 }
+
+/* STEP1_MIDI_DRAWER_HOVER_V1 */
+.midi-drawer {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.midi-drawer-toggle {
+  opacity: 0.25;
+  font-size: 11px;
+  padding: 2px 7px;
+  border-style: dashed;
+  transition: opacity 0.15s ease;
+}
+.midi-drawer:hover .midi-drawer-toggle,
+.midi-drawer:focus-within .midi-drawer-toggle,
+.midi-drawer.open .midi-drawer-toggle {
+  opacity: 1;
+  border-style: solid;
+}
+.midi-drawer-panel {
+  display: none;
+  position: absolute;
+  left: 0;
+  top: calc(100% + 4px);
+  z-index: 9998;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 360px;
+  max-width: 92vw;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--pcdj-bevel, #9c626a);
+  background: rgba(22, 7, 11, 0.98);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.85);
+}
+.midi-drawer:hover .midi-drawer-panel,
+.midi-drawer:focus-within .midi-drawer-panel,
+.midi-drawer.open .midi-drawer-panel {
+  display: flex;
+}
+
+/* STEP2_DECK_TRAY_V1 */
+#dj-loader-tray {
+  margin-top: 10px;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--pcdj-bevel, #9c626a);
+  background: rgba(14, 5, 8, 0.78);
+}
+#dj-loader-tray .tray-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 8px;
+}
+#dj-loader-tray .tray-list {
+  max-height: 185px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+#dj-loader-tray .tray-row {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  gap: 6px;
+  align-items: center;
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 12px;
+}

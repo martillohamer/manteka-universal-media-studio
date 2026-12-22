@@ -172,3 +172,51 @@ export class DjMixer {
     return { L: read(this.analyserL, this._bufL), R: read(this.analyserR, this._bufR) };
   }
 }
+
+/* STEP3_SYNC_TRAY_NO_SEED_V1 */
+(() => {
+  let userLoaded = false;
+
+  const syncSelectsFromTray = (tracks) => {
+    const list = Array.isArray(tracks) ? tracks : [];
+    for (const id of ["deck-a-track", "deck-b-track"]) {
+      const sel = document.getElementById(id);
+      if (!sel) continue;
+      const prev = sel.value;
+      sel.innerHTML = "";
+      if (!list.length) {
+        const ph = document.createElement("option");
+        ph.value = "";
+        ph.textContent = "— Vacío —";
+        sel.appendChild(ph);
+        sel.value = "";
+        continue;
+      }
+      for (const tr of list) {
+        const opt = document.createElement("option");
+        opt.value = tr.url;
+        opt.textContent = tr.name;
+        sel.appendChild(opt);
+      }
+      if (prev && list.some(t => t.url === prev)) sel.value = prev;
+    }
+  };
+
+  window.addEventListener("kiri:tray-updated", (e) => {
+    userLoaded = true;
+    syncSelectsFromTray(e.detail && e.detail.tracks);
+  });
+
+  const clearSeededDecks = () => {
+    if (userLoaded) return;
+    if (window.winamp) {
+      if (Array.isArray(window.winamp.tracks)) window.winamp.tracks = [];
+      if (Array.isArray(window.winamp.playlist)) window.winamp.playlist = [];
+    }
+    syncSelectsFromTray(window.__kiriTrayTracks || []);
+  };
+
+  clearSeededDecks();
+  setTimeout(clearSeededDecks, 150);
+  setTimeout(clearSeededDecks, 600);
+})();

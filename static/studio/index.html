@@ -897,4 +897,157 @@ loadLibrary();
   purgeInitialTracks();
 })();
 </script>
+
+<script>
+(() => {
+  // STEP1_MIDI_DRAWER_HOVER_V1
+  const header = document.querySelector("header .row, header, .topbar") || document.body;
+  if (document.querySelector(".midi-drawer")) return;
+
+  const labels = [
+    "← Descargas", "Actualizar", "MIDI", "Learn XF", "Learn A", "Learn B",
+    "Learn Rate A", "Learn Rate B", "Reset MIDI", "Mapa MIDI", "MIDI: off", "Piel: PCDJ"
+  ];
+  const norm = (s) => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const targets = new Set(labels.map(norm));
+
+  const matches = Array.from(header.querySelectorAll("a, button, span, label")).filter(el => {
+    if (el.closest(".midi-drawer")) return false;
+    const t = norm(el.textContent);
+    return targets.has(t) || t.startsWith("midi:") || t.startsWith("piel:");
+  });
+
+  if (!matches.length) return;
+
+  // Si todos comparten un contenedor intermedio distinto de header, moverlo entero o sus hijos
+  const first = matches[0];
+  const anchorParent = first.parentElement;
+  const drawer = document.createElement("div");
+  drawer.className = "midi-drawer";
+
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.className = "midi-drawer-toggle";
+  toggle.textContent = "MIDI / Tools ▾";
+  toggle.setAttribute("aria-expanded", "false");
+
+  const panel = document.createElement("div");
+  panel.className = "midi-drawer-panel";
+
+  const midiBar = document.getElementById("midi-map-bar");
+  if (midiBar && matches.every(m => midiBar.contains(m))) {
+    panel.appendChild(midiBar);
+  }
+  matches.forEach(el => {
+    if (!panel.contains(el)) panel.appendChild(el);
+  });
+
+  toggle.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const open = drawer.classList.toggle("open");
+    toggle.setAttribute("aria-expanded", String(open));
+  });
+  document.addEventListener("click", (e) => {
+    if (!drawer.contains(e.target)) {
+      drawer.classList.remove("open");
+      toggle.setAttribute("aria-expanded", "false");
+    }
+  });
+
+  drawer.append(toggle, panel);
+  if (anchorParent) anchorParent.prepend(drawer);
+  else header.prepend(drawer);
+})();
+</script>
+
+
+<script>
+(() => {
+  // STEP2_DECK_TRAY_V1
+  const decks = document.querySelector(".decks");
+  if (!decks || document.getElementById("dj-loader-tray")) return;
+
+  const tray = document.createElement("section");
+  tray.id = "dj-loader-tray";
+  tray.setAttribute("aria-label", "Bandeja de carga A/B");
+  tray.innerHTML = `
+    <div class="tray-bar">
+      <button type="button" id="tray-add-files">Añadir archivos</button>
+      <button type="button" id="tray-add-dir">Añadir carpeta</button>
+      <input type="url" id="tray-url-input" placeholder="URL de audio..." style="flex:1;min-width:140px;">
+      <button type="button" id="tray-add-url">Añadir URL</button>
+      <button type="button" id="tray-clear">Limpiar lista</button>
+      <input type="file" id="tray-file-input" accept="audio/*,.mp3,.wav,.flac,.ogg,.m4a,.aac,.opus" multiple hidden>
+      <input type="file" id="tray-dir-input" webkitdirectory directory multiple hidden>
+    </div>
+    <div class="tray-list" id="tray-list"></div>
+  `;
+  decks.insertAdjacentElement("afterend", tray);
+
+  window.__kiriTrayTracks = window.__kiriTrayTracks || [];
+  const listEl = tray.querySelector("#tray-list");
+
+  const sendToDeck = (deckId, track) => {
+    const sel = document.getElementById(deckId);
+    if (!sel) return;
+    let opt = Array.from(sel.options).find(o => o.value === track.url);
+    if (!opt) {
+      opt = document.createElement("option");
+      opt.value = track.url;
+      opt.textContent = track.name;
+      sel.appendChild(opt);
+    }
+    sel.value = track.url;
+    sel.dispatchEvent(new Event("change", { bubbles: true }));
+    window.dispatchEvent(new CustomEvent("kiri:deck-load", { detail: { deck: deckId, track } }));
+  };
+
+  const renderTray = () => {
+    listEl.innerHTML = "";
+    window.__kiriTrayTracks.forEach((tr) => {
+      const row = document.createElement("div");
+      row.className = "tray-row";
+      const title = document.createElement("span");
+      title.textContent = tr.name;
+      const toA = document.createElement("button");
+      toA.type = "button";
+      toA.textContent = "→ A";
+      toA.onclick = () => sendToDeck("deck-a-track", tr);
+      const toB = document.createElement("button");
+      toB.type = "button";
+      toB.textContent = "→ B";
+      toB.onclick = () => sendToDeck("deck-b-track", tr);
+      row.append(title, toA, toB);
+      listEl.appendChild(row);
+    });
+    window.dispatchEvent(new CustomEvent("kiri:tray-updated", { detail: { tracks: window.__kiriTrayTracks } }));
+  };
+
+  const ingest = (files) => {
+    for (const f of Array.from(files || [])) {
+      if (!f.type.startsWith("audio/") && !/\.(mp3|wav|flac|ogg|m4a|aac|opus)$/i.test(f.name)) continue;
+      window.__kiriTrayTracks.push({ name: f.name, url: URL.createObjectURL(f) });
+    }
+    renderTray();
+  };
+
+  tray.querySelector("#tray-add-files").onclick = () => tray.querySelector("#tray-file-input").click();
+  tray.querySelector("#tray-add-dir").onclick = () => tray.querySelector("#tray-dir-input").click();
+  tray.querySelector("#tray-file-input").onchange = (e) => { ingest(e.target.files); e.target.value = ""; };
+  tray.querySelector("#tray-dir-input").onchange = (e) => { ingest(e.target.files); e.target.value = ""; };
+  tray.querySelector("#tray-add-url").onclick = () => {
+    const inp = tray.querySelector("#tray-url-input");
+    const url = (inp.value || "").trim();
+    if (!url) return;
+    window.__kiriTrayTracks.push({ name: url.split("/").pop() || url, url });
+    inp.value = "";
+    renderTray();
+  };
+  tray.querySelector("#tray-clear").onclick = () => {
+    window.__kiriTrayTracks.length = 0;
+    renderTray();
+  };
+})();
+</script>
+
 </body></html>
