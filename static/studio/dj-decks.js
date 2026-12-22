@@ -9,12 +9,19 @@ export class DjMixer {
     this.xfA = null; this.xfB = null;
     this.decks = { A: this.mkDeck(), B: this.mkDeck() };
   }
-  mkDeck() { const audio = new Audio(); audio.crossOrigin = "anonymous"; return { audio, low: null, mid: null, high: null, gain: null, src: null }; }
+  mkDeck() {
+    const audio = new Audio();
+    audio.crossOrigin = "anonymous";
+    audio.addEventListener("error", () => {
+      console.warn("[DJ] audio error:", audio.src, audio.error?.code, audio.error?.message);
+    });
+    return { audio, low: null, mid: null, high: null, gain: null, src: null };
+  }
   ensureGraph() {
     if (this.ctx) return;
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     this.ctx = new AudioCtx();
-    this.masterGain = this.ctx.createGain();
+    this.masterGain = this.ctx.createGain(); this.masterGain.gain.value = 1;
     this.xfA = this.ctx.createGain(); this.xfB = this.ctx.createGain();
     this.destStream = this.ctx.createMediaStreamDestination();
     this.xfA.connect(this.masterGain); this.xfB.connect(this.masterGain);
@@ -39,11 +46,33 @@ export class DjMixer {
     this.setCrossfader(0.5);
   }
   loadDeck(k, url) { this.ensureGraph(); this.decks[k].audio.src = url; this.decks[k].audio.load(); }
-  toggleDeck(k) {
-    this.ensureGraph(); if (this.ctx.state === "suspended") this.ctx.resume();
-    const a = this.decks[k].audio; a.paused ? a.play().catch(() => {}) : a.pause();
+  async toggleDeck(k) {
+    this.ensureGraph();
+    if (this.ctx.state === "suspended") {
+      try { await this.ctx.resume(); } catch (e) { console.warn("[DJ] resume err:", e); }
+    }
+    const a = this.decks[k].audio;
+    if (!a.src) { console.warn(`[DJ] Deck ${k} sin src cargado`); return; }
+    if (a.paused) {
+      try { await a.play(); } catch (e) { console.warn(`[DJ] Deck ${k} play err:`, e); }
+    } else {
+      a.pause();
+    }
   }
   setRate(k, r) { this.decks[k].audio.playbackRate = Number(r) || 1; }
+  cueDeck(k) {
+    this.ensureGraph();
+    if (this.ctx.state === "suspended") this.ctx.resume().catch(() => {});
+    const a = this.decks[k].audio;
+    if (!a.src) return;
+    a.currentTime = 0;
+    a.play().catch(() => {});
+  }
+  setDeckGain(k, v) {
+    const d = this.decks[k];
+    if (d && d.gain) d.gain.gain.value = Math.max(0, Math.min(1.5, Number(v) || 0));
+    else if (d) d.audio.volume = Math.max(0, Math.min(1, Number(v) || 0));
+  }
   applyProfile(key) {
     const p = FX_PROFILES[key] || FX_PROFILES.club;
     for (const k of ["A", "B"]) {

@@ -1,22 +1,22 @@
 <!doctype html><html lang="es"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1.0"/>
 <title>KIRI Studio</title><link rel="stylesheet" href="/static/studio/studio.css"/>  <link rel="stylesheet" href="/static/studio/skin-pcdj.css">
 </head><body>
-<div class="topbar"><div><h1>KIRI Studio</h1><div class="mono">Winamp · Mesa DJ · Cabina</div></div>
+<div class="topbar"><div><h1>KIRI Studio</h1><div class="mono">Winamp · Mesa DJ · Cabina</div><section class="card pcdj-recordcase"><div class="row" style="padding:8px;justify-content:space-between;"><strong>Recordcase</strong><input id="rc-filter" type="search" placeholder="Filtrar pistas..." style="max-width:260px;"/></div><table><thead><tr><th>#</th><th>Archivo</th><th>Cargar</th></tr></thead><tbody id="recordcase-body"></tbody></table></section></div>
 <div class="row"><a href="/"><button>← Descargas</button></a><button id="btn-refresh" class="primary">Actualizar</button><button id="btn-midi">MIDI</button><button id="btn-midi-learn-xf">Learn XF</button><button id="btn-midi-learn-a">Learn A</button><button id="btn-midi-learn-b">Learn B</button><button id="btn-midi-learn-rate-a">Learn Rate A</button><button id="btn-midi-learn-rate-b">Learn Rate B</button><button id="btn-midi-reset">Reset MIDI</button><button id="btn-midi-map-toggle" title="Mostrar/ocultar mapa MIDI">Mapa MIDI</button><span id="midi-status" class="mono">MIDI: off</span><button id="btn-skin-toggle" title="Cambiar piel Clásico / PCDJ">Piel: Clásico</button></div></div></div>
 
 <div id="midi-map-bar" class="panel" style="display:none;margin:6px 0 10px;padding:8px 12px;"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;"><span class="mono" style="opacity:.85;">Mapa MIDI (localStorage)</span><button id="btn-midi-map-hide" style="padding:2px 8px;">Ocultar</button></div><pre id="midi-map-view" class="mono" style="margin:0;max-height:110px;overflow:auto;"></pre></div><div class="grid">
   <section class="card"><h2>Winamp</h2><canvas id="winamp-canvas"></canvas>
     <audio id="winamp-audio" controls style="width:100%;margin:8px 0;"></audio>
     <div class="row"><button id="wa-prev">⏮</button><button id="wa-toggle" class="primary">▶/⏸</button><button id="wa-next">⏭</button><span id="wa-status" class="mono">Sin pista</span></div>
-    <div id="wa-playlist" class="playlist"></div></section>
+    <div id="wa-playlist" class="playlist"><div class="pcdj-faders"><div style="text-align:center;"><div class="mono">A</div><input id="vol-a" class="pcdj-vslider" type="range" min="0" max="1.25" step="0.01" value="1"/></div><div class="mono" style="text-align:center;">MASTER<br/>L / R</div><div style="text-align:center;"><div class="mono">B</div><input id="vol-b" class="pcdj-vslider" type="range" min="0" max="1.25" step="0.01" value="1"/></div></div></div></section>
   <section class="card"><h2>Mesa DJ</h2><div class="row">
     <select id="dj-profile"><option value="club">Club</option><option value="broadcast">Broadcast</option><option value="vinyl">Vinyl Warm</option></select>
     <input id="dj-xfade" type="range" min="0" max="1" step="0.01" value="0.5"/></div>
     <div class="decks">
-      <div class="deck"><h3>Deck A</h3><select id="deck-a-track" style="width:100%;margin-bottom:6px;"></select>
-        <div class="row"><button id="deck-a-play">Play</button><input id="deck-a-rate" type="number" step="0.02" value="1.0" style="width:68px;"/></div></div>
-      <div class="deck"><h3>Deck B</h3><select id="deck-b-track" style="width:100%;margin-bottom:6px;"></select>
-        <div class="row"><button id="deck-b-play">Play</button><input id="deck-b-rate" type="number" step="0.02" value="1.0" style="width:68px;"/></div></div>
+      <div class="deck"><h3>Deck A</h3><div id="lcd-a" class="pcdj-lcd"><div class="pcdj-lcd-time">00:00.00</div><div class="mono">PITCH 1.00x</div></div><select id="deck-a-track" style="width:100%;margin-bottom:6px;"></select>
+        <div class="row"><button id="deck-a-cue" class="pcdj-cue">CUE</button><button id="deck-a-play">Play</button><input id="deck-a-rate" type="number" step="0.02" value="1.0" style="width:68px;"/></div></div>
+      <div class="deck"><h3>Deck B</h3><div id="lcd-b" class="pcdj-lcd"><div class="pcdj-lcd-time">00:00.00</div><div class="mono">PITCH 1.00x</div></div><select id="deck-b-track" style="width:100%;margin-bottom:6px;"></select>
+        <div class="row"><button id="deck-b-cue" class="pcdj-cue">CUE</button><button id="deck-b-play">Play</button><input id="deck-b-rate" type="number" step="0.02" value="1.0" style="width:68px;"/></div></div>
     </div></section>
   <section class="card"><h2>Cabina</h2><div class="row">
     <button id="booth-rec" class="primary">● Grabar</button><button id="booth-stop">■ Guardar</button>
@@ -108,5 +108,56 @@ const applySkin = (skin) => {
 applySkin((() => { try { return localStorage.getItem(SKIN_KEY) || "classic"; } catch { return "classic"; } })());
 const skinBtn = document.getElementById("btn-skin-toggle");
 if (skinBtn) skinBtn.onclick = () => applySkin(document.body.classList.contains("skin-pcdj") ? "classic" : "pcdj");
+const renderRecordcase = (filter = "") => {
+  const tb = document.getElementById("recordcase-body");
+  if (!tb) return;
+  const q = filter.trim().toLowerCase();
+  const list = (winamp.tracks || []).map((t, i) => ({ t, i })).filter(({ t }) => !q || t.name.toLowerCase().includes(q));
+  tb.innerHTML = list.map(({ t, i }) => `<tr>
+    <td class="mono">${i + 1}</td>
+    <td>${t.name}</td>
+    <td class="row">
+      <button data-rc="A" data-idx="${i}">→ A</button>
+      <button data-rc="B" data-idx="${i}">→ B</button>
+    </td>
+  </tr>`).join("");
+  tb.querySelectorAll("button[data-rc]").forEach(btn => {
+    btn.onclick = () => {
+      const deck = btn.dataset.rc;
+      const idx = +btn.dataset.idx;
+      const track = winamp.tracks[idx];
+      if (!track) return;
+      const sel = document.getElementById(deck === "A" ? "deck-a-track" : "deck-b-track");
+      if (sel) sel.value = String(idx);
+      mixer.loadDeck(deck, track.url);
+    };
+  });
+};
+const rcFilter = document.getElementById("rc-filter");
+if (rcFilter) rcFilter.oninput = e => renderRecordcase(e.target.value);
+const cueA = document.getElementById("deck-a-cue");
+const cueB = document.getElementById("deck-b-cue");
+if (cueA) cueA.onclick = () => mixer.cueDeck("A");
+if (cueB) cueB.onclick = () => mixer.cueDeck("B");
+const volA = document.getElementById("vol-a");
+const volB = document.getElementById("vol-b");
+if (volA) volA.oninput = e => mixer.setDeckGain("A", e.target.value);
+if (volB) volB.oninput = e => mixer.setDeckGain("B", e.target.value);
+const origLoadLib = loadLibrary;
+loadLibrary = async () => { await origLoadLib(); renderRecordcase(rcFilter ? rcFilter.value : ""); };
+setInterval(() => {
+  for (const k of ["A", "B"]) {
+    const audio = mixer?.decks?.[k]?.audio;
+    const lcd = document.getElementById(k === "A" ? "lcd-a" : "lcd-b");
+    if (!audio || !lcd) continue;
+    const sec = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+    const m = String(Math.floor(sec / 60)).padStart(2, "0");
+    const s = (sec % 60).toFixed(2).padStart(5, "0");
+    const tEl = lcd.querySelector(".pcdj-lcd-time");
+    const rEl = lcd.querySelector(".mono");
+    if (tEl) tEl.textContent = `${m}:${s}`;
+    if (rEl) rEl.textContent = `PITCH ${(audio.playbackRate || 1).toFixed(2)}x`;
+  }
+}, 120);
 loadLibrary();
 </script></body></html>

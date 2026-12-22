@@ -1,70 +1,150 @@
 /* Numark PCDJ booth skin — opt-in via body.skin-pcdj */
 body.skin-pcdj {
-  --pcdj-bg: #07090d;
-  --pcdj-panel: #0e131b;
-  --pcdj-panel-2: #151c27;
-  --pcdj-border: #273244;
-  --pcdj-text: #e6edf7;
-  --pcdj-muted: #8b9bb4;
+  --pcdj-metal-top: #7b2c32;
+  --pcdj-metal-mid: #531b21;
+  --pcdj-metal-dark: #2a0d12;
+  --pcdj-chassis: #151821;
+  --pcdj-lcd: #8eb7d9;
+  --pcdj-lcd-ink: #0a1420;
+  --pcdj-border: #8d4b52;
+  --pcdj-bevel-hi: rgba(255, 215, 220, 0.22);
+  --pcdj-bevel-lo: rgba(0, 0, 0, 0.68);
   --pcdj-accent: #ff5a1f;
   --pcdj-accent-2: #00d1ff;
-  --pcdj-ok: #22c55e;
-  --pcdj-warn: #f59e0b;
 
   background:
-    radial-gradient(circle at 18% 0%, rgba(255, 90, 31, 0.14), transparent 42%),
-    radial-gradient(circle at 82% 0%, rgba(0, 209, 255, 0.11), transparent 45%),
-    var(--pcdj-bg);
-  color: var(--pcdj-text);
-  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    linear-gradient(180deg, #1b1117 0%, #0d1017 45%, #07090e 100%);
+  color: #f3f6fb;
+  font-family: "Segoe UI", Tahoma, sans-serif;
 }
 
-body.skin-pcdj .panel,
 body.skin-pcdj .card,
-body.skin-pcdj .deck,
-body.skin-pcdj .mixer-panel,
-body.skin-pcdj .booth-panel {
-  background: linear-gradient(180deg, var(--pcdj-panel-2) 0%, var(--pcdj-panel) 100%);
+body.skin-pcdj .panel,
+body.skin-pcdj #midi-map-bar {
+  background:
+    repeating-linear-gradient(
+      90deg,
+      rgba(255, 255, 255, 0.025) 0px,
+      rgba(255, 255, 255, 0.025) 2px,
+      transparent 2px,
+      transparent 6px
+    ),
+    linear-gradient(180deg, var(--pcdj-metal-top) 0%, var(--pcdj-metal-mid) 58%, var(--pcdj-metal-dark) 100%);
   border: 1px solid var(--pcdj-border);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 10px 28px rgba(0, 0, 0, 0.45);
-  border-radius: 10px;
+  border-radius: 6px;
+  box-shadow:
+    inset 0 1px 0 var(--pcdj-bevel-hi),
+    inset 0 -2px 0 var(--pcdj-bevel-lo),
+    0 10px 24px rgba(0, 0, 0, 0.55);
+}
+
+body.skin-pcdj .deck {
+  background: linear-gradient(180deg, #68242b 0%, #381318 100%);
+  border: 1px solid #9d5b62;
+  border-radius: 6px;
+  padding: 10px;
+  box-shadow: inset 0 1px 0 var(--pcdj-bevel-hi), inset 0 0 0 1px rgba(0, 0, 0, 0.45);
+}
+
+body.skin-pcdj .pcdj-lcd {
+  background: linear-gradient(180deg, #a6cce8 0%, var(--pcdj-lcd) 100%);
+  color: var(--pcdj-lcd-ink);
+  border: 2px solid #2b3847;
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-family: "Consolas", "Courier New", monospace;
+  font-weight: 700;
+  box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.45);
+  margin-bottom: 8px;
+}
+
+body.skin-pcdj .pcdj-lcd-time {
+  font-size: 1.05rem;
+  letter-spacing: 0.06em;
 }
 
 body.skin-pcdj button {
-  background: #17202e;
-  color: var(--pcdj-text);
-  border: 1px solid #2d3b52;
-  border-radius: 6px;
-  transition: border-color 120ms ease, background 120ms ease, transform 80ms ease;
+  background: linear-gradient(180deg, #4b5565 0%, #262c36 52%, #151920 100%);
+  color: #f4f7fb;
+  border: 1px solid #7d8899;
+  border-radius: 4px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 2px 4px rgba(0, 0, 0, 0.5);
+  font-weight: 600;
 }
 
 body.skin-pcdj button:hover {
   border-color: var(--pcdj-accent-2);
-  background: #1e2a3d;
+  filter: brightness(1.08);
 }
 
-body.skin-pcdj button.primary {
-  background: linear-gradient(180deg, #ff743d 0%, var(--pcdj-accent) 100%);
-  border-color: #ff8c5e;
-  color: #090b0f;
-  font-weight: 700;
+body.skin-pcdj button.primary,
+body.skin-pcdj .pcdj-cue {
+  background: linear-gradient(180deg, #3a414d 0%, #1b1f27 100%);
+  border-color: #aeb7c4;
+  color: #ffffff;
 }
 
-body.skin-pcdj input[type="range"] {
-  accent-color: var(--pcdj-accent);
+body.skin-pcdj .pcdj-cue {
+  min-width: 58px;
+  letter-spacing: 0.06em;
+}
+
+body.skin-pcdj .pcdj-faders {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  gap: 12px;
+  align-items: center;
+  margin-top: 8px;
+  padding: 8px;
+  background: rgba(10, 12, 18, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 5px;
+}
+
+body.skin-pcdj .pcdj-vslider {
+  writing-mode: vertical-lr;
+  direction: rtl;
+  height: 118px;
+  width: 28px;
+  accent-color: #d9432b;
+}
+
+body.skin-pcdj .pcdj-recordcase {
+  margin-top: 12px;
+  background: #0d1118;
+  border: 1px solid #4c5a70;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+body.skin-pcdj .pcdj-recordcase table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.88rem;
+}
+
+body.skin-pcdj .pcdj-recordcase th {
+  background: linear-gradient(180deg, #58667d 0%, #313a49 100%);
+  color: #ffffff;
+  text-align: left;
+  padding: 6px 8px;
+  border-right: 1px solid #1b212b;
+}
+
+body.skin-pcdj .pcdj-recordcase td {
+  padding: 5px 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+body.skin-pcdj .pcdj-recordcase tr:hover {
+  background: rgba(30, 118, 214, 0.35);
 }
 
 body.skin-pcdj .mono,
 body.skin-pcdj #midi-status {
-  color: var(--pcdj-accent-2);
-  background: rgba(0, 209, 255, 0.08);
-  border: 1px solid rgba(0, 209, 255, 0.25);
-  border-radius: 5px;
+  color: #d7f2ff;
+  background: rgba(8, 16, 26, 0.82);
+  border: 1px solid rgba(142, 183, 217, 0.45);
+  border-radius: 4px;
   padding: 2px 7px;
-}
-
-body.skin-pcdj .booth-meters,
-body.skin-pcdj [id*="meter"] {
-  border-color: #364661;
-  background: #06080c;
 }
