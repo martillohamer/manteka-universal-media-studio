@@ -68,6 +68,70 @@ export class DjMixer {
     a.currentTime = 0;
     a.play().catch(() => {});
   }
+  setAutoDjProvider(fn) { this._autoDjProvider = typeof fn === "function" ? fn : null; }
+  setAutoDj(enabled, fadeSec = 3.0) {
+    this._autoDj = Boolean(enabled);
+    this._autoDjFadeSec = Math.max(0.5, Number(fadeSec) || 3.0);
+    this._autoDjTriggeredFor = null;
+    if (this._autoDj) {
+      this.ensureGraph();
+      if (this.ctx && this.ctx.state === "suspended") this.ctx.resume().catch(() => {});
+      const a = this.decks.A.audio;
+      const b = this.decks.B.audio;
+      if (a.paused && b.paused && a.src) {
+        this.setCrossfader(0);
+        a.play().catch(() => {});
+      }
+      this._startAutoDjLoop();
+    } else if (this._autoDjTimer) {
+      clearInterval(this._autoDjTimer);
+      this._autoDjTimer = null;
+    }
+  }
+  _startAutoDjLoop() {
+    if (this._autoDjTimer) clearInterval(this._autoDjTimer);
+    this._autoDjTimer = setInterval(() => {
+      if (!this._autoDj) return;
+      const activeKey = (this.xfade ?? 0.5) <= 0.5 ? "A" : "B";
+      const nextKey = activeKey === "A" ? "B" : "A";
+      const cur = this.decks[activeKey]?.audio;
+      const nxt = this.decks[nextKey]?.audio;
+      if (!cur || !nxt || !cur.src || cur.paused) return;
+      const dur = cur.duration;
+      if (!Number.isFinite(dur) || dur <= 0) return;
+      const rem = dur - cur.currentTime;
+      const token = `${activeKey}:${cur.src}:${Math.floor(dur)}`;
+      if (rem <= this._autoDjFadeSec && this._autoDjTriggeredFor !== token) {
+        this._autoDjTriggeredFor = token;
+        if (this._autoDjProvider) {
+          const nextTrack = this._autoDjProvider(nextKey);
+          if (nextTrack && nextTrack.url) {
+            nxt.pause();
+            nxt.currentTime = 0;
+            this.loadDeck(nextKey, nextTrack.url);
+          }
+        }
+        nxt.currentTime = 0;
+        nxt.play().catch(() => {});
+        const targetXf = nextKey === "B" ? 1 : 0;
+        const startXf = this.xfade ?? 0.5;
+        const steps = 20;
+        let step = 0;
+        const fadeTimer = setInterval(() => {
+          step += 1;
+          const t = Math.min(1, step / steps);
+          const val = startXf + (targetXf - startXf) * t;
+          this.setCrossfader(val);
+          const xfInput = document.getElementById("dj-xfade");
+          if (xfInput) xfInput.value = String(val.toFixed(2));
+          if (step >= steps) {
+            clearInterval(fadeTimer);
+            cur.pause();
+          }
+        }, Math.max(40, (this._autoDjFadeSec * 1000) / steps));
+      }
+    }, 250);
+  }
   setDeckGain(k, v) {
     const d = this.decks[k];
     if (d && d.gain) d.gain.gain.value = Math.max(0, Math.min(1.5, Number(v) || 0));

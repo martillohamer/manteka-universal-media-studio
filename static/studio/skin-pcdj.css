@@ -251,3 +251,36 @@ body.skin-pcdj.skin-pcdj .deck {
   background: linear-gradient(180deg, rgba(64,15,21,0.92) 0%, rgba(24,7,10,0.96) 100%);
   border-color: #9c626a;
 }
+
+/* CLEAN_BOOTH_V1 */
+body.skin-pcdj .ms-floating {
+  position: static !important;
+  width: auto !important;
+  max-width: 100% !important;
+  z-index: auto !important;
+}
+body.skin-pcdj .section-collapsed {
+  display: none !important;
+}
+body.skin-pcdj .sections-menu {
+  position: relative;
+  display: inline-block;
+}
+body.skin-pcdj .sections-menu-panel {
+  display: none;
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  min-width: 210px;
+  padding: 8px;
+  z-index: 9995;
+  border-radius: 6px;
+  border: 1px solid var(--pcdj-bevel);
+  background: #1b0a0e;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.75);
+}
+body.skin-pcdj .sections-menu.open .sections-menu-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
