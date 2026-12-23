@@ -889,8 +889,11 @@ loadLibrary();
     if (cnt) cnt.textContent = "0 pistas";
   };
 
+  let purging = false;
   const obs = new MutationObserver(() => {
-    if (!allowGalleryLoad) purgeInitialTracks();
+    if (allowGalleryLoad || purging) return;
+    purging = true;
+    try { purgeInitialTracks(); } finally { purging = false; }
   });
   obs.observe(document.body, { childList: true, subtree: true });
   setTimeout(() => obs.disconnect(), 4000);
